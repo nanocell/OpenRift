@@ -1,0 +1,46 @@
+From be391b6bba8330f57a564fbe299289f10d6864d6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 09:34:32 +0200
+Subject: [PATCH] VIT: the Fisheye62 lens of the Rift S
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/vit/vit_tracker.cpp        | 7 +++++++
+ thirdparty/vit/vit_interface.h | 3 +++
+ 2 files changed, 10 insertions(+)
+
+diff --git a/src/vit/vit_tracker.cpp b/src/vit/vit_tracker.cpp
+index 0970843f..8df5e532 100644
+--- a/src/vit/vit_tracker.cpp
++++ b/src/vit/vit_tracker.cpp
+@@ -377,6 +377,13 @@ struct Tracker::Implementation {
+       mp << cam_calib.fx, cam_calib.fy, cam_calib.cx, cam_calib.cy, d[0], d[1], d[2], d[3];
+       KannalaBrandtCamera4 kannala_brandt(mp);
+       model.variant = kannala_brandt;
++    } else if (cam_calib.model == vit::CameraDistortion::VIT_CAMERA_DISTORTION_FISHEYE62) {
++      ASSERT_(cam_calib.distortion_count == 8);
++      Fisheye624Camera<Scalar>::VecN mp;
++      mp << cam_calib.fx, cam_calib.fy, cam_calib.cx, cam_calib.cy, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], 0, 0,
++          0, 0;
++      Fisheye624Camera fisheye624(mp);
++      model.variant = fisheye624;
+     } else if (cam_calib.model == vit::CameraDistortion::VIT_CAMERA_DISTORTION_RT8) {
+       ASSERT_(cam_calib.distortion_count == 9);  // 8 and rpmax
+       PinholeRadtan8Camera<Scalar>::VecN mp;
+diff --git a/thirdparty/vit/vit_interface.h b/thirdparty/vit/vit_interface.h
+index c53e5a15..6c83e6f1 100644
+--- a/thirdparty/vit/vit_interface.h
++++ b/thirdparty/vit/vit_interface.h
+@@ -93,6 +93,9 @@ typedef enum vit_camera_distortion {
+ 	VIT_CAMERA_DISTORTION_RT8,
+ 	//! Distortion Kannala-Brandt (OpenCV fisheye), 4 parameters.
+ 	VIT_CAMERA_DISTORTION_KB4,
++	//! Six radial (k1 to k6) and two tangential (p1, p2) parameters in the angular plane, Fisheye624 without the thin
++	//! prism part, 8 parameters. Not in upstream's interface: only for a tracker that was built with this header.
++	VIT_CAMERA_DISTORTION_FISHEYE62,
+ } vit_camera_distortion_t;
+ 
+ /*!
+-- 
+2.45.1.windows.1
+

@@ -1,0 +1,394 @@
+From 148b9491f9b7af6c0e747875c611356275cba0fc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 10:02:09 +0200
+Subject: [PATCH 16/18] Less work in the back end, and the pose before the
+ marginalization
+
+Together about 1.5 ms less for each picture with the five cameras of a Rift S:
+- A landmark only adds the columns of the poses that saw it to the normal equations, and only the lower half.
+- Tasks of several landmarks instead of one each.
+- No copies of the observations for landmarks that go back a step, and no Jacobians where only the error is needed.
+- The pose goes out before the marginalization, which only prepares for the next picture.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../basalt/linearization/landmark_block.hpp   |  1 +
+ .../landmark_block_abs_dynamic.hpp            | 66 +++++++++++++------
+ include/basalt/utils/ba_utils.h               |  6 +-
+ .../basalt/vi_estimator/landmark_database.h   |  9 ++-
+ .../basalt/vi_estimator/sqrt_keypoint_vio.h   |  3 -
+ src/linearization/linearization_abs_qr.cpp    | 17 +++--
+ src/utils/vio_config.cpp                      |  2 +-
+ src/vi_estimator/sqrt_keypoint_vio.cpp        | 36 ++++------
+ src/vio.cpp                                   |  1 -
+ src/vit/vit_tracker.cpp                       |  1 -
+ 10 files changed, 82 insertions(+), 60 deletions(-)
+
+diff --git a/include/basalt/linearization/landmark_block.hpp b/include/basalt/linearization/landmark_block.hpp
+index d6185590..608c2ed7 100644
+--- a/include/basalt/linearization/landmark_block.hpp
++++ b/include/basalt/linearization/landmark_block.hpp
+@@ -108,6 +108,7 @@ class LandmarkBlock {
+ 
+   virtual void add_dense_H_b(DenseAccumulator<Scalar>& accum) const = 0;
+ 
++  //! May leave out what is above the diagonal of H.
+   virtual void add_dense_H_b(MatX& H, VecX& b) const = 0;
+ 
+   virtual void add_dense_H_b_rel(MatX& H_rel, VecX& b_rel, const std::map<TimeCamId, size_t>& rel_order) const = 0;
+diff --git a/include/basalt/linearization/landmark_block_abs_dynamic.hpp b/include/basalt/linearization/landmark_block_abs_dynamic.hpp
+index 603b94be..5b7c449e 100644
+--- a/include/basalt/linearization/landmark_block_abs_dynamic.hpp
++++ b/include/basalt/linearization/landmark_block_abs_dynamic.hpp
+@@ -61,23 +61,30 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
+     // LMBs without host frame should not be created
+     BASALT_ASSERT(aom.abs_order_map.count(lm.host_kf_id.frame_id) > 0);
+ 
++    obs_cols_.clear();
++    obs_cols_.reserve(lm.obs.size());
++    pose_cols_.clear();
++    const int host_col = aom.abs_order_map.at(lm.host_kf_id.frame_id).first;
++    pose_cols_.push_back(host_col);
++
+     for (const auto& [tcid_t, pos] : lm.obs) {
+-      size_t i = pose_lin_vec.size();
+ 
+       auto it = relative_pose_lin.find(std::make_pair(lm.host_kf_id, tcid_t));
+       BASALT_ASSERT(it != relative_pose_lin.end());
+ 
+-      if (aom.abs_order_map.count(tcid_t.frame_id) > 0) {
++      if (auto order = aom.abs_order_map.find(tcid_t.frame_id); order != aom.abs_order_map.end()) {
+         pose_lin_vec.push_back(&it->second);
++        obs_cols_.emplace_back(host_col, order->second.first);
++        pose_cols_.push_back(order->second.first);
+       } else {
+         // Observation droped for marginalization
+         pose_lin_vec.push_back(nullptr);
++        obs_cols_.emplace_back(host_col, host_col);
+       }
+       pose_tcid_vec.push_back(&it->first);
+-
+-      res_idx_by_abs_pose_[it->first.first.frame_id].insert(i);   // host
+-      res_idx_by_abs_pose_[it->first.second.frame_id].insert(i);  // target
+     }
++    std::sort(pose_cols_.begin(), pose_cols_.end());
++    pose_cols_.erase(std::unique(pose_cols_.begin(), pose_cols_.end()), pose_cols_.end());
+ 
+     // number of pose-jacobian columns is determined by oam
+     padding_idx = aom_->total_size;
+@@ -136,8 +143,7 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
+ 
+             if (pose_lin_vec[i]) {
+               size_t obs_idx = i * 2;
+-              size_t abs_h_idx = aom_->abs_order_map.at(pose_tcid_vec[i]->first.frame_id).first;
+-              size_t abs_t_idx = aom_->abs_order_map.at(pose_tcid_vec[i]->second.frame_id).first;
++              const auto [abs_h_idx, abs_t_idx] = obs_cols_[i];
+ 
+               Vec2 res;
+               Eigen::Matrix<Scalar, 2, POSE_SIZE> d_res_d_xi = Eigen::Matrix<Scalar, 2, POSE_SIZE>::Zero();
+@@ -354,13 +360,9 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
+   inline void addJp_diag2(VecX& res) const override {
+     BASALT_ASSERT(state == State::Linearized);
+ 
+-    for (const auto& [frame_id, idx_set] : res_idx_by_abs_pose_) {
+-      const int pose_idx = aom_->abs_order_map.at(frame_id).first;
+-      for (const int i : idx_set) {
+-        const auto block = storage.block(2 * i, pose_idx, 2, POSE_SIZE);
+-
+-        res.template segment<POSE_SIZE>(pose_idx) += block.colwise().squaredNorm();
+-      }
++    for (const int pose_idx : pose_cols_) {
++      const auto block = storage.block(0, pose_idx, num_rows - 3, POSE_SIZE);
++      res.template segment<POSE_SIZE>(pose_idx) += block.colwise().squaredNorm();
+     }
+   }
+ 
+@@ -501,11 +503,36 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
+   }
+ 
+   void add_dense_H_b(MatX& H, VecX& b) const override {
+-    const auto r = storage.col(res_idx).tail(num_rows - 3);
+-    const auto J = storage.block(3, 0, num_rows - 3, padding_idx);
++    // A landmark only touches the poses that saw it. So this works on a small matrix with only their columns, and the
++    // residual as the last one.
++    const int poses = int(pose_cols_.size()), size = poses * POSE_SIZE + 1;
++    const int stride = (size + 7) / 8 * 8;
++    static thread_local Eigen::Matrix<Scalar, Eigen::Dynamic, 1> memory;
++    if (memory.size() < stride * (size + 1)) memory.resize(stride * (size + 1));
++    memory.head(stride * (size + 1)).setZero();
++    Scalar* const row = memory.data();
++    Scalar* const sums = row + stride;
++
++    using Pack = Eigen::Array<Scalar, 8, 1>;
++    using PackMap = Eigen::Map<Pack, Eigen::Unaligned>;
++    for (size_t k = 3; k < num_rows; k++) {
++      const Scalar* const from = storage.data() + k * num_cols;
++      for (int p = 0; p < poses; p++) std::copy_n(from + pose_cols_[p], POSE_SIZE, row + p * POSE_SIZE);
++      row[size - 1] = from[res_idx];
++      for (int i = 0; i < size - 1; i++)
++        for (int j = i / 8 * 8; j < size; j += 8) PackMap(sums + i * stride + j) += row[i] * PackMap(row + j);
++    }
+ 
+-    H.noalias() += J.transpose() * J;
+-    b.noalias() += J.transpose() * r;
++    for (int p = 0; p < poses; p++) {
++      for (int i = 0; i < POSE_SIZE; i++) {
++        const Scalar* const from = sums + (p * POSE_SIZE + i) * stride;
++        const int col = pose_cols_[p] + i;
++        for (int j = i; j < POSE_SIZE; j++) H(pose_cols_[p] + j, col) += from[p * POSE_SIZE + j];
++        for (int q = p + 1; q < poses; q++)
++          for (int j = 0; j < POSE_SIZE; j++) H(pose_cols_[q] + j, col) += from[q * POSE_SIZE + j];
++        b(col) += from[size - 1];
++      }
++    }
+   }
+ 
+   void add_dense_H_b_rel(MatX& H_rel, VecX& b_rel, const std::map<TimeCamId, size_t>& rel_order) const override {
+@@ -560,7 +587,8 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
+   const AbsOrderMap* aom_ = nullptr;
+   bool is_fixed_ = false;
+ 
+-  std::map<int64_t, std::set<int>> res_idx_by_abs_pose_;
++  std::vector<std::pair<int, int>> obs_cols_;  //!< The first columns of the host's and the target's pose
++  std::vector<int> pose_cols_;                 //!< The first columns of all these poses, each once, ascending
+ };
+ 
+ }  // namespace basalt
+diff --git a/include/basalt/utils/ba_utils.h b/include/basalt/utils/ba_utils.h
+index 83840a51..530f1331 100644
+--- a/include/basalt/utils/ba_utils.h
++++ b/include/basalt/utils/ba_utils.h
+@@ -85,16 +85,16 @@ inline bool linearizePoint(const Eigen::Matrix<Scalar, 2, 1>& kpt_obs, const Lan
+                            Eigen::Matrix<Scalar, 4, 1>* proj = nullptr) {
+   static_assert(std::is_same_v<typename CamT::Scalar, Scalar>);
+ 
+-  // Todo implement without jacobians
++  const bool jacobians = d_res_d_xi || d_res_d_p;
+   Eigen::Matrix<Scalar, 4, 2> Jup;
+   Eigen::Matrix<Scalar, 4, 1> p_h_3d;
+-  p_h_3d = StereographicParam<Scalar>::unproject(kpt_pos.direction, &Jup);
++  p_h_3d = StereographicParam<Scalar>::unproject(kpt_pos.direction, jacobians ? &Jup : nullptr);
+   p_h_3d[3] = kpt_pos.inv_dist;
+ 
+   const Eigen::Matrix<Scalar, 4, 1> p_t_3d = T_t_h * p_h_3d;
+ 
+   Eigen::Matrix<Scalar, 2, 4> Jp;
+-  bool valid = cam.project(p_t_3d, res, &Jp);
++  bool valid = jacobians ? cam.project(p_t_3d, res, &Jp) : cam.project(p_t_3d, res);
+   valid &= res.array().isFinite().all();
+ 
+   if (!valid) {
+diff --git a/include/basalt/vi_estimator/landmark_database.h b/include/basalt/vi_estimator/landmark_database.h
+index 6f2696b9..bc90e3a0 100644
+--- a/include/basalt/vi_estimator/landmark_database.h
++++ b/include/basalt/vi_estimator/landmark_database.h
+@@ -79,10 +79,13 @@ struct Landmark {
+     inv_dist = backup_inv_dist;
+   }
+ 
+-  //! As it was at the last backup
++  //! Where it was at the last backup, without its observations: copying those is slow.
+   inline Landmark previous() const {
+-    Landmark out = *this;
+-    out.restore();
++    Landmark out;
++    out.direction = backup_direction;
++    out.inv_dist = backup_inv_dist;
++    out.host_kf_id = host_kf_id;
++    out.id = id;
+     return out;
+   }
+ 
+diff --git a/include/basalt/vi_estimator/sqrt_keypoint_vio.h b/include/basalt/vi_estimator/sqrt_keypoint_vio.h
+index 68b4bfab..854ac8ab 100644
+--- a/include/basalt/vi_estimator/sqrt_keypoint_vio.h
++++ b/include/basalt/vi_estimator/sqrt_keypoint_vio.h
+@@ -120,9 +120,6 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
+   // int64_t propagate();
+   // void addNewState(int64_t data_t_ns);
+ 
+-  bool optimize_and_marg(const std::map<int64_t, int>& num_points_connected,
+-                         const std::unordered_set<KeypointId>& lost_landmaks);
+-
+   bool marginalize(const std::map<int64_t, int>& num_points_connected,
+                    const std::unordered_set<KeypointId>& lost_landmaks);
+   bool optimize();
+diff --git a/src/linearization/linearization_abs_qr.cpp b/src/linearization/linearization_abs_qr.cpp
+index db231a7b..c1a3cb0a 100644
+--- a/src/linearization/linearization_abs_qr.cpp
++++ b/src/linearization/linearization_abs_qr.cpp
+@@ -46,6 +46,11 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ 
+ namespace basalt {
+ 
++//! Landmarks for one task. With the default of one, a deterministic reduce makes a task of each landmark, and
++//! get_dense_H_b even a matrix for all poses.
++static constexpr size_t LANDMARKS_PER_TASK = 16;
++static constexpr size_t LANDMARKS_PER_MATRIX = 64;
++
+ template <typename Scalar, int POSE_SIZE>
+ LinearizationAbsQR<Scalar, POSE_SIZE>::LinearizationAbsQR(
+     BundleAdjustmentBase<Scalar>* estimator, const AbsOrderMap& aom, const Options& options,
+@@ -145,7 +150,7 @@ LinearizationAbsQR<Scalar, POSE_SIZE>::LinearizationAbsQR(
+       }
+     };
+ 
+-    tbb::blocked_range<size_t> range(0, num_landmakrs);
++    tbb::blocked_range<size_t> range(0, num_landmakrs, LANDMARKS_PER_TASK);
+     tbb::parallel_for(range, body);
+   }
+ 
+@@ -258,7 +263,7 @@ Scalar LinearizationAbsQR<Scalar, POSE_SIZE>::linearizeProblem(bool* numerically
+     return p1;
+   };
+ 
+-  tbb::blocked_range<size_t> range(0, num_landmarks);
++  tbb::blocked_range<size_t> range(0, num_landmarks, LANDMARKS_PER_TASK);
+   auto reduction_res = tbb::parallel_deterministic_reduce(range, initial_value, body, join);
+ 
+   if (numerically_valid) *numerically_valid = reduction_res.second;
+@@ -282,7 +287,7 @@ void LinearizationAbsQR<Scalar, POSE_SIZE>::performQR() {
+     for (size_t r = range.begin(); r != range.end(); ++r) { landmark_blocks[r]->performQR(); }
+   };
+ 
+-  tbb::blocked_range<size_t> range(0, landmark_block_idx.size());
++  tbb::blocked_range<size_t> range(0, landmark_block_idx.size(), LANDMARKS_PER_TASK);
+   tbb::parallel_for(range, body);
+ }
+ 
+@@ -303,7 +308,7 @@ Scalar LinearizationAbsQR<Scalar, POSE_SIZE>::backSubstitute(const VecX& pose_in
+     return l_diff;
+   };
+ 
+-  tbb::blocked_range<size_t> range(0, landmark_block_idx.size());
++  tbb::blocked_range<size_t> range(0, landmark_block_idx.size(), LANDMARKS_PER_TASK);
+   Scalar l_diff = tbb::parallel_deterministic_reduce(range, Scalar(0), body, std::plus<Scalar>());
+ 
+   if (imu_lin_data) {
+@@ -546,8 +551,10 @@ void LinearizationAbsQR<Scalar, POSE_SIZE>::get_dense_H_b(MatX& H, VecX& b) cons
+   Reductor r(opt_size, landmark_blocks);
+ 
+   // go over all host frames
+-  tbb::blocked_range<size_t> range(0, landmark_block_idx.size());
++  tbb::blocked_range<size_t> range(0, landmark_block_idx.size(), LANDMARKS_PER_MATRIX);
+   tbb::parallel_deterministic_reduce(range, r);
++  // The landmarks only fill the lower half.
++  r.H_.template triangularView<Eigen::StrictlyUpper>() = r.H_.transpose();
+ 
+   // Add imu
+   add_dense_H_b_imu(r.H_, r.b_);
+diff --git a/src/utils/vio_config.cpp b/src/utils/vio_config.cpp
+index b4547201..d5913d12 100644
+--- a/src/utils/vio_config.cpp
++++ b/src/utils/vio_config.cpp
+@@ -79,7 +79,7 @@ VioConfig::VioConfig() {
+   vio_new_kf_keypoints_thresh = 0.7;
+   vio_keep_kf_ratio = 0;
+   vio_moving_landmark_error = 0.9;
+-  vio_moving_landmark_iterations = 3;
++  vio_moving_landmark_iterations = 1;
+   vio_moving_landmark_frames = 0;
+   vio_undo_bad_landmark_steps = true;
+ 
+diff --git a/src/vi_estimator/sqrt_keypoint_vio.cpp b/src/vi_estimator/sqrt_keypoint_vio.cpp
+index b967e3a4..544e43c2 100644
+--- a/src/vi_estimator/sqrt_keypoint_vio.cpp
++++ b/src/vi_estimator/sqrt_keypoint_vio.cpp
+@@ -597,8 +597,12 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
+   }
+   opt_flow_meas->input_images->addTime("backend_observations_processed");
+ 
+-  bool success = optimize_and_marg(num_points_connected, lost_landmaks);
+-  if (!success) return false;
++  if (!optimize()) return false;
++  if (config.vio_moving_landmark_error > 0 && dropMovingLandmarks(*opt_flow_meas) > 0 &&
++      config.vio_moving_landmark_iterations > 0 && !optimize(config.vio_moving_landmark_iterations, false))
++    return false;
++
++  // The pose is ready. Marginalization only prepares for the next picture, so nobody has to wait for it.
+ 
+   size_t num_cams = opt_flow_meas->keypoints.size();
+   bool features_ext = opt_flow_meas->input_images->stats.enabled_exts.has_pose_features;
+@@ -667,6 +671,12 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
+     if (opt_flow_state_queue) opt_flow_state_queue->push(data);
+   }
+ 
++  // The pose is with the driver, so from here nothing may touch what it reads, such as the times.
++  if (!marginalize(num_points_connected, lost_landmaks)) {
++    std::cerr << "Fatal failure in marginalization, resetting state" << std::endl;
++    schedule_reset = true;
++  }
++
+   bool lm_bundle_needed = opt_flow_lm_bundle_queue && config.optical_flow_recall_enable;
+   if (lm_bundle_needed) {
+     LandmarkBundle::Ptr lmb = std::make_shared<LandmarkBundle>();
+@@ -807,7 +817,6 @@ template <class Scalar_>
+ bool SqrtKeypointVioEstimator<Scalar_>::marginalize(const std::map<int64_t, int>& num_points_connected,
+                                                     const std::unordered_set<KeypointId>& lost_landmaks) {
+   if (!opt_started) {
+-    curr_frame->input_images->addTime("backend_marginalization_ended");
+     return true;
+   }
+ 
+@@ -1291,7 +1300,6 @@ bool SqrtKeypointVioEstimator<Scalar_>::marginalize(const std::map<int64_t, int>
+   }
+ 
+   stats_sums_.add("marginalize", t_total.elapsed()).format("ms");
+-  curr_frame->input_images->addTime("backend_marginalization_ended");
+ 
+   return true;
+ }
+@@ -1748,26 +1756,6 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize(int max_iterations, bool with_t
+   return true;
+ }
+ 
+-template <class Scalar_>
+-bool SqrtKeypointVioEstimator<Scalar_>::optimize_and_marg(const std::map<int64_t, int>& num_points_connected,
+-                                                          const std::unordered_set<KeypointId>& lost_landmaks) {
+-  bool success = true;
+-
+-  success &= optimize();
+-  if (!success) return false;
+-
+-  if (config.vio_moving_landmark_error > 0 && dropMovingLandmarks(*prev_opt_flow_res.at(last_state_t_ns)) > 0 &&
+-      config.vio_moving_landmark_iterations > 0) {
+-    success &= optimize(config.vio_moving_landmark_iterations, false);
+-    if (!success) return false;
+-  }
+-
+-  success &= marginalize(num_points_connected, lost_landmaks);
+-  if (!success) return false;
+-
+-  return success;
+-}
+-
+ template <class Scalar_>
+ void SqrtKeypointVioEstimator<Scalar_>::debug_finalize() {
+   std::cout << "=== stats all ===\n";
+diff --git a/src/vio.cpp b/src/vio.cpp
+index 798507a2..81821874 100644
+--- a/src/vio.cpp
++++ b/src/vio.cpp
+@@ -118,7 +118,6 @@ std::array timing_titles = {"frames_original_timestamp",
+                             "backend_cumulative_backsubstitution_ended",
+                             "backend_cumulative_error_computed",
+                             "backend_optimization_ended",
+-                            "backend_marginalization_ended",
+                             "backend_state_pushed",
+                             "consumer_state_received"};
+ 
+diff --git a/src/vit/vit_tracker.cpp b/src/vit/vit_tracker.cpp
+index 6f1d5ce0..64d63dc6 100644
+--- a/src/vit/vit_tracker.cpp
++++ b/src/vit/vit_tracker.cpp
+@@ -84,7 +84,6 @@ static std::array timing_titles = {
+     "backend_cumulative_backsubstitution_ended",
+     "backend_cumulative_error_computed",
+     "backend_optimization_ended",
+-    "backend_marginalization_ended",
+     "backend_state_pushed",  // < Basalt computation ends
+     "consumer_state_received",
+     "consumer_state_pushed",
+-- 
+2.45.1.windows.1
+

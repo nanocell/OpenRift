@@ -1,0 +1,223 @@
+From 4eae7f6344bd9ce08f3541f028d9b5a0edd1595b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 10:46:47 +0200
+Subject: [PATCH] Leave out landmarks that don't stay in place
+
+Something close to a camera that moves along with the head, such as an arm, and a screen that shows a moving picture
+gave landmarks that pull the pose along. Each counts no more than an error of one pixel does, but near ones move the
+pose a lot. After the pose is worked out, those that fit much worse than most are now dropped, before marginalization
+keeps their pull, and the pose is worked out again without them. When that would be more than a third, the poses are
+wrong rather than the landmarks, and none is dropped.
+
+Two recordings with the headset, against its motion sensor: swimming 1.33 to 0.53 mm and 2.43 to 0.72 mm (typical),
+corrections over 2 mm 82 to 2 and 102 to 5 a minute, path length 15 % too long to 1 %.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ include/basalt/utils/vio_config.h             |  4 ++
+ .../basalt/vi_estimator/sqrt_keypoint_vio.h   |  7 +++
+ src/utils/vio_config.cpp                      |  3 +
+ src/vi_estimator/sqrt_keypoint_vio.cpp        | 62 ++++++++++++++++++-
+ src/vit/vit_tracker.cpp                       |  3 +
+ 5 files changed, 76 insertions(+), 3 deletions(-)
+
+diff --git a/include/basalt/utils/vio_config.h b/include/basalt/utils/vio_config.h
+index 34fa7024..f347e2e4 100644
+--- a/include/basalt/utils/vio_config.h
++++ b/include/basalt/utils/vio_config.h
+@@ -79,6 +79,10 @@ struct VioConfig {
+   int vio_min_frames_after_kf;
+   float vio_new_kf_keypoints_thresh;
+   float vio_keep_kf_ratio;  //!< Not part of config files. See its use in SqrtKeypointVioEstimator::measure. 0 is off
++  //! Not part of config files. Pixels that a landmark may be off, see dropMovingLandmarks. 0 is off
++  float vio_moving_landmark_error;
++  int vio_moving_landmark_iterations;  //!< For the pose without the dropped landmarks. 0 only leaves them out later
++  int vio_moving_landmark_frames;      //!< How long a dropped track stays out. 0 as long as it is followed
+   bool vio_undo_bad_landmark_steps;  //!< Not part of config files. See undoBadLandmarkSteps
+   bool vio_debug;
+   bool vio_extended_logging;
+diff --git a/include/basalt/vi_estimator/sqrt_keypoint_vio.h b/include/basalt/vi_estimator/sqrt_keypoint_vio.h
+index 05362458..68b4bfab 100644
+--- a/include/basalt/vi_estimator/sqrt_keypoint_vio.h
++++ b/include/basalt/vi_estimator/sqrt_keypoint_vio.h
+@@ -126,6 +126,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
+   bool marginalize(const std::map<int64_t, int>& num_points_connected,
+                    const std::unordered_set<KeypointId>& lost_landmaks);
+   bool optimize();
++  bool optimize(int max_iterations, bool with_times);
+ 
+   bool show_uimat(UIMAT m) const;
+ 
+@@ -134,6 +135,11 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
+ 
+   void logMargNullspace();
+   size_t countSeenLandmarks(const OpticalFlowResult& flow) const;
++
++  //! Drops the landmarks that don't stay where they are in the room, such as on an arm in front of a camera or on a
++  //! screen: those that fit the poses much worse than most do. Being near, a few of them can pull the pose along.
++  //! Returns how many.
++  size_t dropMovingLandmarks(const OpticalFlowResult& flow);
+   Eigen::VectorXd checkMargNullspace() const;
+   Eigen::VectorXd checkMargEigenvalues() const;
+ 
+@@ -202,6 +208,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
+ 
+   bool take_kf;
+   int frames_after_kf;
++  std::unordered_map<LandmarkId, size_t> moving_landmarks;  //!< Dropped ones that are still seen, and since which frame
+   size_t landmarks_at_kf = 0;  //!< How many landmarks the last keyframe saw
+   size_t frame_count = 0;
+   std::set<int64_t> kf_ids;
+diff --git a/src/utils/vio_config.cpp b/src/utils/vio_config.cpp
+index 8fd31c31..b4547201 100644
+--- a/src/utils/vio_config.cpp
++++ b/src/utils/vio_config.cpp
+@@ -78,6 +78,9 @@ VioConfig::VioConfig() {
+   vio_min_frames_after_kf = 5;
+   vio_new_kf_keypoints_thresh = 0.7;
+   vio_keep_kf_ratio = 0;
++  vio_moving_landmark_error = 0.9;
++  vio_moving_landmark_iterations = 3;
++  vio_moving_landmark_frames = 0;
+   vio_undo_bad_landmark_steps = true;
+ 
+   vio_debug = false;
+diff --git a/src/vi_estimator/sqrt_keypoint_vio.cpp b/src/vi_estimator/sqrt_keypoint_vio.cpp
+index 7ae0a957..b967e3a4 100644
+--- a/src/vi_estimator/sqrt_keypoint_vio.cpp
++++ b/src/vi_estimator/sqrt_keypoint_vio.cpp
+@@ -155,6 +155,7 @@ bool SqrtKeypointVioEstimator<Scalar>::resetState(typename IntegratedImuMeasurem
+   imu_meas.clear();
+   prev_opt_flow_res.clear();
+   num_points_kf.clear();
++  moving_landmarks.clear();
+ 
+   // Setup marginalization
+   marg_data.is_sqrt = config.vio_sqrt_marg;
+@@ -458,7 +459,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
+         num_points_connected[tcid_host.frame_id]++;
+ 
+         connected[i]++;
+-      } else {
++      } else if (moving_landmarks.count(kpt_id) == 0) {
+         unconnected_obs[i].emplace(kpt_id);
+       }
+     }
+@@ -722,6 +723,49 @@ size_t SqrtKeypointVioEstimator<Scalar_>::countSeenLandmarks(const OpticalFlowRe
+   return ids.size();
+ }
+ 
++template <class Scalar_>
++size_t SqrtKeypointVioEstimator<Scalar_>::dropMovingLandmarks(const OpticalFlowResult& flow) {
++  constexpr size_t MIN_OBS = 4, KEEP = 60;
++  constexpr Scalar TIMES_MIDDLE = 3;
++
++  for (auto it = moving_landmarks.begin(); it != moving_landmarks.end();) {
++    bool seen = false;
++    for (const auto& keypoints : flow.keypoints) seen = seen || keypoints.count(it->first) > 0;
++    const bool out = seen && (config.vio_moving_landmark_frames == 0 ||
++                              frame_count - it->second < size_t(config.vio_moving_landmark_frames));
++    it = out ? std::next(it) : moving_landmarks.erase(it);
++  }
++
++  Scalar error;
++  std::map<int, std::vector<std::pair<TimeCamId, Scalar>>> all;
++  this->computeError(error, &all, 0);
++  std::vector<std::pair<Scalar, LandmarkId>> errors;
++  for (const auto& [id, obs] : all) {
++    Scalar sum = 0;
++    size_t n = 0;
++    for (const auto& [_, e] : obs) {
++      if (e <= 0) continue;  // Where it was first seen, or behind the camera
++      sum += e * e;
++      n++;
++    }
++    if (n >= MIN_OBS) errors.emplace_back(std::sqrt(sum / n), id);
++  }
++  if (errors.size() <= KEEP) return 0;
++
++  std::sort(errors.begin(), errors.end(), std::greater<>());
++  const Scalar limit = std::max(Scalar(config.vio_moving_landmark_error), TIMES_MIDDLE * errors[errors.size() / 2].first);
++  size_t drop = 0;
++  while (drop < errors.size() && errors[drop].first > limit) drop++;
++  // With this many it is the poses that are wrong, not the landmarks. Always leave enough of them.
++  if (drop * 3 > errors.size()) return 0;
++  drop = std::min(drop, errors.size() - KEEP);
++  for (size_t i = 0; i < drop; i++) {
++    lmdb.removeLandmark(errors[i].second);
++    moving_landmarks[errors[i].second] = frame_count;
++  }
++  return drop;
++}
++
+ template <class Scalar_>
+ void SqrtKeypointVioEstimator<Scalar_>::logMargNullspace() {
+   nullspace_marg_data.order = marg_data.order;
+@@ -1254,6 +1298,11 @@ bool SqrtKeypointVioEstimator<Scalar_>::marginalize(const std::map<int64_t, int>
+ 
+ template <class Scalar_>
+ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
++  return optimize(config.vio_max_iterations, true);
++}
++
++template <class Scalar_>
++bool SqrtKeypointVioEstimator<Scalar_>::optimize(int max_iterations, bool with_times) {
+   if (config.vio_debug) { std::cout << "=================================" << std::endl; }
+ 
+   int64_t initial_ts = std::chrono::steady_clock::now().time_since_epoch().count();
+@@ -1338,7 +1387,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
+ 
+     int it = 0;
+     int it_rejected = 0;
+-    for (; it <= config.vio_max_iterations && !terminated;) {
++    for (; it <= max_iterations && !terminated;) {
+       if (it > 0) { timer_iteration.reset(); }
+ 
+       Scalar error_total = 0;
+@@ -1405,7 +1454,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
+ 
+       // inner loop for backtracking in LM (still count as main iteration
+       // though)
+-      for (int j = 0; it <= config.vio_max_iterations && !terminated; j++) {
++      for (int j = 0; it <= max_iterations && !terminated; j++) {
+         if (j > 0) {
+           timer_iteration.reset();
+           if (config.vio_debug) { std::cout << "Iteration " << it << ", backtracking" << std::endl; }
+@@ -1689,6 +1738,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
+   times[2] += times[1];
+   times[3] += times[2];
+ 
++  if (!with_times) return true;  // Those of the first time are in
+   curr_frame->input_images->addTime("backend_cumulative_linearization_ended", times[0]);
+   curr_frame->input_images->addTime("backend_cumulative_solver_ended", times[1]);
+   curr_frame->input_images->addTime("backend_cumulative_backsubstitution_ended", times[2]);
+@@ -1706,6 +1756,12 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize_and_marg(const std::map<int64_t
+   success &= optimize();
+   if (!success) return false;
+ 
++  if (config.vio_moving_landmark_error > 0 && dropMovingLandmarks(*prev_opt_flow_res.at(last_state_t_ns)) > 0 &&
++      config.vio_moving_landmark_iterations > 0) {
++    success &= optimize(config.vio_moving_landmark_iterations, false);
++    if (!success) return false;
++  }
++
+   success &= marginalize(num_points_connected, lost_landmaks);
+   if (!success) return false;
+ 
+diff --git a/src/vit/vit_tracker.cpp b/src/vit/vit_tracker.cpp
+index 8df5e532..6f1d5ce0 100644
+--- a/src/vit/vit_tracker.cpp
++++ b/src/vit/vit_tracker.cpp
+@@ -149,6 +149,9 @@ static void apply_options(VioConfig &c, const std::string &text) {
+     OPTION(vio_min_frames_after_kf);
+     OPTION(vio_new_kf_keypoints_thresh);
+     OPTION(vio_keep_kf_ratio);
++    OPTION(vio_moving_landmark_error);
++    OPTION(vio_moving_landmark_iterations);
++    OPTION(vio_moving_landmark_frames);
+     OPTION(vio_undo_bad_landmark_steps);
+     OPTION(vio_max_iterations);
+     OPTION(vio_obs_std_dev);
+-- 
+2.45.1.windows.1
+

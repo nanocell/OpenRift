@@ -1,0 +1,9 @@
+# Copyright 2026, Van Aarde Krynauw and OpenRift contributors
+# SPDX-License-Identifier: BSL-1.0
+# Made by scripts/render_island.py
+newmtl island
+Ka 1 1 1
+Kd 1 1 1
+Ks 0 0 0
+illum 0
+map_Kd island.png

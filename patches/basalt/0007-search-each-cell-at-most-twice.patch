@@ -1,0 +1,54 @@
+diff --git a/src/utils/keypoints.cpp b/src/utils/keypoints.cpp
+index 02a8c76a..6d728a76 100644
+--- a/src/utils/keypoints.cpp
++++ b/src/utils/keypoints.cpp
+@@ -168,29 +168,37 @@ void detectKeypointsWithCells(const basalt::Image<const uint16_t>& img_raw, Keyp
+ 
+       int points_added = 0;
+       int threshold = max_threshold;
++      std::vector<cv::KeyPoint> points;
++      int points_threshold = 0;  // What the points were searched with
+ 
+       while (points_added < num_points_cell && threshold >= min_threshold) {
+-        std::vector<cv::KeyPoint> points;
+-        cv::FAST(subImg, points, threshold);
++        // The response of a point is the highest threshold that still finds it. So after one search with the lowest
++        // threshold, the points of the thresholds above are known too.
++        const bool once = num_points_cell == 1 && threshold < max_threshold;
++        if (!once || points_threshold == 0 || points_threshold == max_threshold) {
++          points_threshold = threshold;
++          while (once && points_threshold / 2 >= min_threshold) points_threshold /= 2;
++          points.clear();
++          cv::FAST(subImg, points, points_threshold);
++        }
++        std::vector<cv::KeyPoint> strong;
++        for (const cv::KeyPoint& p : points)
++          if (!once || p.response >= threshold) strong.push_back(p);
+ 
+-        std::sort(points.begin(), points.end(),
++        std::sort(strong.begin(), strong.end(),
+                   [](const cv::KeyPoint& a, const cv::KeyPoint& b) -> bool { return a.response > b.response; });
+ 
+-        //        std::cout << "Detected " << points.size() << " points.
+-        //        Threshold "
+-        //                  << threshold << std::endl;
+-
+-        for (size_t i = 0; i < points.size() && points_added < num_points_cell; i++) {
+-          float full_x = x + points[i].pt.x;
+-          float full_y = y + points[i].pt.y;
++        for (size_t i = 0; i < strong.size() && points_added < num_points_cell; i++) {
++          float full_x = x + strong[i].pt.x;
++          float full_y = y + strong[i].pt.y;
+           float dist_to_center = Eigen::Vector2f{full_x - img_raw.w / 2, full_y - img_raw.h / 2}.norm();
+ 
+           if (safe_radius != 0.0 && dist_to_center >= safe_radius) continue;
+           if (masks.inBounds(full_x, full_y)) continue;
+           if (!img_raw.InBounds(full_x, full_y, EDGE_THRESHOLD)) continue;
+ 
+-          kd.corners.emplace_back(x + points[i].pt.x, y + points[i].pt.y);
+-          kd.corner_responses.emplace_back(points[i].response);
++          kd.corners.emplace_back(full_x, full_y);
++          kd.corner_responses.emplace_back(strong[i].response);
+           points_added++;
+         }
+ 

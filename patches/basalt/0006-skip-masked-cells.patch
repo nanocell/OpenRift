@@ -1,0 +1,31 @@
+diff --git a/include/basalt/utils/keypoints.h b/include/basalt/utils/keypoints.h
+index b323d55c..077e6897 100644
+--- a/include/basalt/utils/keypoints.h
++++ b/include/basalt/utils/keypoints.h
+@@ -67,6 +67,13 @@ struct Masks {
+     return std::any_of(masks.cbegin(), masks.cend(), [x, y](const Rect& mask) { return mask.inBounds(x, y); });
+   }
+ 
++  //! Whether one mask alone covers all pixels of a square cell.
++  bool coverCell(size_t x, size_t y, int size) const {
++    const float right = x + size - 1, bottom = y + size - 1;
++    return std::any_of(masks.cbegin(), masks.cend(),
++                       [&](const Rect& mask) { return mask.inBounds(x, y) && mask.inBounds(right, bottom); });
++  }
++
+   Masks& operator+=(const Masks& rhs) {
+     masks.insert(masks.end(), rhs.masks.begin(), rhs.masks.end());
+     return *this;
+diff --git a/src/utils/keypoints.cpp b/src/utils/keypoints.cpp
+index de56b0a7..02a8c76a 100644
+--- a/src/utils/keypoints.cpp
++++ b/src/utils/keypoints.cpp
+@@ -154,6 +154,8 @@ void detectKeypointsWithCells(const basalt::Image<const uint16_t>& img_raw, Keyp
+   for (size_t x = x_start; x <= x_stop; x += PATCH_SIZE) {
+     for (size_t y = y_start; y <= y_stop; y += PATCH_SIZE) {
+       if (cells((y - y_start) / PATCH_SIZE, (x - x_start) / PATCH_SIZE) >= num_points_cell) continue;
++      // Every point found here would be thrown away below. Points lie on whole pixels.
++      if (masks.coverCell(x, y, PATCH_SIZE)) continue;
+ 
+       const basalt::Image<const uint16_t> sub_img_raw = img_raw.SubImage(x, y, PATCH_SIZE, PATCH_SIZE);
+ 

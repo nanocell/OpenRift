@@ -1,0 +1,40 @@
+/*
+ * Copyright 2022 Jan Schmidt
+ * SPDX-License-Identifier: BSL-1.0
+ */
+
+/*!
+ * @file
+ * @brief  Oculus Rift S utility functions
+ * @author Jan Schmidt <jan@centricular.com>
+ * @ingroup drv_rift_s
+ */
+
+#pragma once
+
+#include "tracking/t_tracking.h"
+
+#include "rift_s_firmware.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+//! How far the world has to be turned about the vertical to bring the first orientation to the second, radians.
+float
+rift_s_optical_yaw_error(const struct xrt_quat *imu_orientation, const struct xrt_quat *optical_orientation);
+
+// Apply optical yaw around world Y, preserving the IMU's gravity alignment.
+// Returns the applied angle in radians. Large discrepancies are corrected by 10%.
+float
+rift_s_apply_optical_yaw(struct xrt_quat *imu_orientation, const struct xrt_quat *optical_orientation);
+
+struct t_camera_calibration
+rift_s_get_cam_calib(struct rift_s_camera_calibration_block *camera_calibration, enum rift_s_camera_id cam_id);
+
+struct t_stereo_camera_calibration *
+rift_s_create_stereo_camera_calib_rotated(struct rift_s_camera_calibration_block *camera_calibration);
+
+#ifdef __cplusplus
+}
+#endif

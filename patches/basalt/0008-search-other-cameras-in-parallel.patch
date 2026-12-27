@@ -1,0 +1,48 @@
+diff --git a/include/basalt/optical_flow/frame_to_frame_optical_flow.h b/include/basalt/optical_flow/frame_to_frame_optical_flow.h
+index 87675bde..630a75ab 100644
+--- a/include/basalt/optical_flow/frame_to_frame_optical_flow.h
++++ b/include/basalt/optical_flow/frame_to_frame_optical_flow.h
+@@ -576,11 +576,18 @@ class FrameToFrameOpticalFlow final : public OpticalFlowTyped<Scalar, Pattern> {
+ 
+   Keypoints addPointsForCamera(size_t cam_id) {
+     KeypointsData kd;  // Detected new points
++    detectPointsForCamera(cam_id, kd);
++    return addDetectedPoints(cam_id, kd);
++  }
++
++  void detectPointsForCamera(size_t cam_id, KeypointsData& kd) const {
+     detectKeypointsWithCells(pyramid->at(cam_id).lvl(0), kd, cells.at(cam_id), config.optical_flow_detection_grid_size,
+                              config.optical_flow_detection_num_points_cell, config.optical_flow_detection_min_threshold,
+                              config.optical_flow_detection_max_threshold, config.optical_flow_image_safe_radius,
+                              transforms->input_images->masks.at(cam_id));
++  }
+ 
++  Keypoints addDetectedPoints(size_t cam_id, const KeypointsData& kd) {
+     Keypoints new_kpts;
+     for (size_t i = 0; i < kd.corners.size(); i++) {  // Set new points as keypoints
+       const Eigen::Vector2d& corner = kd.corners[i];
+@@ -654,13 +661,17 @@ class FrameToFrameOpticalFlow final : public OpticalFlowTyped<Scalar, Pattern> {
+     }
+     transforms->input_images->addTime("frontend_matching_ended");
+ 
+-    for (size_t i = 1; i < getNumCams(); i++) {
+-      Masks& ms = transforms->input_images->masks.at(i);
+-
+-      // Update masks and detect features on area not overlapping with cam0
+-      if (!config.optical_flow_detection_nonoverlap) continue;
+-      ms += cam0OverlapCellsMasksForCam(i);
+-      Keypoints kpts_no = addPointsForCamera(i);
++    // Update masks and detect features on area not overlapping with cam0
++    if (config.optical_flow_detection_nonoverlap) {
++      std::vector<KeypointsData> kds(getNumCams());
++      tbb::parallel_for(tbb::blocked_range<size_t>(1, getNumCams(), 1), [&](const tbb::blocked_range<size_t>& r) {
++        for (size_t i = r.begin(); i != r.end(); ++i) {
++          transforms->input_images->masks.at(i) += cam0OverlapCellsMasksForCam(i);
++          detectPointsForCamera(i, kds[i]);
++        }
++      });
++      // One after another, so that the ids stay the same
++      for (size_t i = 1; i < getNumCams(); i++) addDetectedPoints(i, kds[i]);
+     }
+     transforms->input_images->addTime("frontend_detection_cami_ended");
+   }

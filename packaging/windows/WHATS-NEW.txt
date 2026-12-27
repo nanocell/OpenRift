@@ -1,0 +1,19 @@
+0.52.0
+- Updates and downloads come from the public project page, https://github.com/nanocell/OpenRift. A folder that
+  updates by git goes on as before.
+- SteamVR's background follows when you go from one copy of the driver to another.
+
+0.51.0
+- OpenRift-Setup.exe installs OpenRift, with an entry in the Start menu, and Windows' list of apps removes it again.
+- OpenRift-Standalone.zip runs from its own folder without installing. Both versions update themselves.
+
+0.50.0
+- The Home page of the app has a wide picture of the island of its own.
+- OpenRift names its author, Van Aarde Krynauw.
+
+0.49.0
+- The OpenRift app replaces the console window of RiftS-Setup: it shows the state of the headset, USB and the
+  controllers, checks Windows' USB settings, pairs controllers and starts room setup.
+- The driver has a version number, and the app can download and install updates.
+- A controller that comes back into view, such as from behind your head, is in your hand again sooner.
+- Your room is recognized sooner after the start.

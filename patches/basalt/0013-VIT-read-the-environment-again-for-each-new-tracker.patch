@@ -1,0 +1,64 @@
+From 49d5b91e4e0e7e295b11f005100faec5ce36dda6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 08:07:37 +0200
+Subject: [PATCH 13/13] VIT: read the environment again for each new tracker
+
+On Windows getenv() of this library has a copy from when it was loaded. A program that starts tracking again with other
+settings in BASALT_OPTIONS now gets them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/vit/vit_tracker.cpp | 28 +++++++++++++++++++++++-----
+ 1 file changed, 23 insertions(+), 5 deletions(-)
+
+diff --git a/src/vit/vit_tracker.cpp b/src/vit/vit_tracker.cpp
+index 012948a6..0970843f 100644
+--- a/src/vit/vit_tracker.cpp
++++ b/src/vit/vit_tracker.cpp
+@@ -95,6 +95,23 @@ namespace basalt::vit_implementation {
+ 
+ //! Changes any of these settings from a text like "vio_max_states=5,optical_flow_epipolar_error=0.01", for comparing
+ //! settings on a recording. An unknown name or a value that isn't a number is an error, never something else than asked.
++#ifdef _WIN32
++extern "C" __declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char *, char *, unsigned long);
++#endif
++
++//! The variable as it is now, empty without one. On Windows getenv() has a copy from when this library was loaded, so a
++//! program couldn't change a setting for the next tracker.
++static std::string environment(const char *name) {
++#ifdef _WIN32
++  char value[4096];
++  const unsigned long length = GetEnvironmentVariableA(name, value, sizeof(value));
++  return length < sizeof(value) ? std::string(value, length) : std::string();
++#else
++  const char *value = std::getenv(name);
++  return value ? value : "";
++#endif
++}
++
+ static void apply_options(VioConfig &c, const std::string &text) {
+   std::stringstream options(text);
+   std::string option;
+@@ -232,13 +249,14 @@ struct Tracker::Implementation {
+     if (config->file == nullptr) {
+       // Bound the pool even without a unified config. A single thread can leave
+       // both five-camera pipeline stages behind; benchmarks may select 1..4 for comparison.
+-      if (const char *value = std::getenv("BASALT_MAX_THREADS")) {
++      if (const std::string value = environment("BASALT_MAX_THREADS"); !value.empty()) {
+         char *end = nullptr;
+-        const long requested = std::strtol(value, &end, 10);
+-        if (end != value && *end == '\0' && requested >= 1 && requested <= 4) num_threads = int(requested);
++        const long requested = std::strtol(value.c_str(), &end, 10);
++        if (end != value.c_str() && *end == '\0' && requested >= 1 && requested <= 4) num_threads = int(requested);
+       }
+-      if (const char *value = std::getenv("BASALT_KEEP_KF")) vio_config.vio_keep_kf_ratio = float(std::atof(value));
+-      if (const char *value = std::getenv("BASALT_OPTIONS")) apply_options(vio_config, value);
++      if (const std::string value = environment("BASALT_KEEP_KF"); !value.empty())
++        vio_config.vio_keep_kf_ratio = float(std::atof(value.c_str()));
++      apply_options(vio_config, environment("BASALT_OPTIONS"));
+       cout << "Basalt max parallelism=" << num_threads << "\n";
+       tbb_global_control =
+           std::make_unique<tbb::global_control>(tbb::global_control::max_allowed_parallelism, num_threads);
+-- 
+2.45.1.windows.1
+

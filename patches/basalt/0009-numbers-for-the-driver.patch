@@ -1,0 +1,132 @@
+diff --git a/cmake_modules/basalt.def b/cmake_modules/basalt.def
+index 0dcd2196..981d7397 100644
+--- a/cmake_modules/basalt.def
++++ b/cmake_modules/basalt.def
+@@ -21,3 +21,4 @@ EXPORTS
+   vit_tracker_start
+   vit_tracker_stop
+   vit_tracker_supports_safe_recreation
++  vit_pose_get_openrift_numbers
+diff --git a/include/basalt/optical_flow/optical_flow.h b/include/basalt/optical_flow/optical_flow.h
+index 2297f587..c7e398d3 100644
+--- a/include/basalt/optical_flow/optical_flow.h
++++ b/include/basalt/optical_flow/optical_flow.h
+@@ -77,6 +77,15 @@ struct LandmarkBundle {
+   Eigen::aligned_vector<Eigen::Vector4f> lms = {};
+ };
+ 
++//! A tracked point as the backend sees it, for the record of the driver. Known to the driver as openrift_slam_point.
++struct SlamPointNumbers {
++  uint32_t id;
++  uint32_t camera;
++  float x, y;              //!< Where it was seen, in pixels
++  float error_x, error_y;  //!< Expected minus seen, in pixels. NaN while its distance is not known
++  float inverse_distance;  //!< From this camera, 0 while not known
++};
++
+ struct OpticalFlowInput {
+   using Ptr = std::shared_ptr<OpticalFlowInput>;
+   using Vec3 = Eigen::Matrix<double, 3, 1>;
+@@ -98,6 +107,9 @@ struct OpticalFlowInput {
+   std::vector<Masks> masks{};     //!< Regions of the image to ignore
+   UIMAT show_uimat = UIMAT::ALL;  //!< Which matrix to compute for the UI
+ 
++  std::vector<SlamPointNumbers> point_numbers{};  //!< Filled in with the pose features extension
++  bool made_keyframe = false;                     //!< Whether the backend kept this picture as a reference
++
+   vit::TimeStats stats;  //!< Keeps track of internal metrics for this t_ns
+   void addTime(const char* name, int64_t custom_ts = INT64_MIN) { stats.addTime(name, custom_ts); }
+ };
+diff --git a/include/basalt/vit/vit_tracker.hpp b/include/basalt/vit/vit_tracker.hpp
+index 2de90878..5228a586 100644
+--- a/include/basalt/vit/vit_tracker.hpp
++++ b/include/basalt/vit/vit_tracker.hpp
+@@ -75,12 +75,21 @@ struct Tracker final : vit::Tracker {
+   std::unique_ptr<Implementation> impl_;
+ };
+ 
++//! What the driver records about a pose. The driver has the same definition in t_vit_loader.h.
++extern "C" struct openrift_slam_numbers {
++  double accel_bias[3], gyro_bias[3];  //!< The sensor's own error as estimated, m/s^2 and rad/s
++  uint32_t keyframe;                   //!< Whether this picture became a reference
++  uint32_t point_count;
++  const void *points;  //!< SlamPointNumbers, valid until the pose is destroyed
++};
++
+ struct Pose final : vit::Pose {
+   ~Pose() override = default;
+ 
+   vit::Result get_data(vit::PoseData *out_data) const override;
+   vit::Result get_timing(vit::PoseTiming *out_timing) const override;
+   vit::Result get_features(uint32_t camera_index, vit::PoseFeatures *out_features) const override;
++  bool get_numbers(struct openrift_slam_numbers *out) const;
+ 
+  private:
+   friend Tracker;
+diff --git a/src/vi_estimator/sqrt_keypoint_vio.cpp b/src/vi_estimator/sqrt_keypoint_vio.cpp
+index 4cb5e96f..49464d38 100644
+--- a/src/vi_estimator/sqrt_keypoint_vio.cpp
++++ b/src/vi_estimator/sqrt_keypoint_vio.cpp
+@@ -485,6 +485,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
+   if (take_kf) {
+     // Triangulate new points from one of the observations (with sufficient
+     // baseline) and make keyframe
++    opt_flow_meas->input_images->made_keyframe = true;
+     take_kf = false;
+     frames_after_kf = 0;
+     kf_ids.emplace(last_state_t_ns);
+@@ -625,6 +626,22 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
+           data->input_images->stats.addFeature(i, lm);
+         }
+       }
++
++      std::vector<SlamPointNumbers>& numbers = data->input_images->point_numbers;
++      for (size_t i = 0; i < num_cams; i++) {
++        std::unordered_map<KeypointId, const Eigen::Vector4d*> expected;
++        for (const Eigen::Vector4d& v : projections->at(i)) expected[KeypointId(v.w())] = &v;
++        for (const auto& [id, keypoint] : opt_flow_meas->keypoints[i]) {
++          const Eigen::Vector2f seen = keypoint.translation().template cast<float>();
++          SlamPointNumbers n{uint32_t(id), uint32_t(i), seen.x(), seen.y(), NAN, NAN, 0};
++          if (auto it = expected.find(id); it != expected.end()) {
++            n.error_x = float(it->second->x()) - n.x;
++            n.error_y = float(it->second->y()) - n.y;
++            n.inverse_distance = float(it->second->z());
++          }
++          numbers.push_back(n);
++        }
++      }
+     }
+     curr_frame->input_images->addTime("backend_state_pushed");
+     if (out_state_queue) out_state_queue->push(data);
+diff --git a/src/vit/vit_tracker.cpp b/src/vit/vit_tracker.cpp
+index f5f16ae5..5f3dadff 100644
+--- a/src/vit/vit_tracker.cpp
++++ b/src/vit/vit_tracker.cpp
+@@ -749,8 +749,27 @@ vit::Result Pose::get_features(uint32_t camera_index, vit::PoseFeatures *out_fea
+   return impl_->get_features(camera_index, out_features);
+ }
+ 
++bool Pose::get_numbers(openrift_slam_numbers *out) const {
++  const PoseVelBiasState<double> &state = *impl_->state;
++  if (!state.input_images || !state.input_images->stats.enabled_exts.has_pose_features) return false;
++  for (int i = 0; i < 3; i++) {
++    out->accel_bias[i] = state.bias_accel[i];
++    out->gyro_bias[i] = state.bias_gyro[i];
++  }
++  out->keyframe = state.input_images->made_keyframe;
++  out->point_count = uint32_t(state.input_images->point_numbers.size());
++  out->points = state.input_images->point_numbers.data();
++  return true;
++}
++
+ }  // namespace basalt::vit_implementation
+ 
++// Optional, for the record of the driver. Needs the pose features extension.
++extern "C" __attribute__((visibility("default"))) bool vit_pose_get_openrift_numbers(
++    const vit_pose_t *pose, basalt::vit_implementation::openrift_slam_numbers *out) {
++  return static_cast<const basalt::vit_implementation::Pose *>(static_cast<const vit::Pose *>(pose))->get_numbers(out);
++}
++
+ vit_result_t vit_tracker_create(const vit_config_t *config, vit_tracker_t **out_tracker) {
+   try {
+     vit::Tracker *tracker = new basalt::vit_implementation::Tracker(config);

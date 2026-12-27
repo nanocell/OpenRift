@@ -1,0 +1,115 @@
+diff --git a/include/basalt/utils/vio_config.h b/include/basalt/utils/vio_config.h
+index 4d385321..9c737302 100644
+--- a/include/basalt/utils/vio_config.h
++++ b/include/basalt/utils/vio_config.h
+@@ -78,6 +78,7 @@ struct VioConfig {
+   int vio_max_kfs;
+   int vio_min_frames_after_kf;
+   float vio_new_kf_keypoints_thresh;
++  float vio_keep_kf_ratio;  //!< Not part of config files. See its use in SqrtKeypointVioEstimator::measure. 0 is off
+   bool vio_debug;
+   bool vio_extended_logging;
+ 
+diff --git a/include/basalt/vi_estimator/sqrt_keypoint_vio.h b/include/basalt/vi_estimator/sqrt_keypoint_vio.h
+index a3677c49..05362458 100644
+--- a/include/basalt/vi_estimator/sqrt_keypoint_vio.h
++++ b/include/basalt/vi_estimator/sqrt_keypoint_vio.h
+@@ -133,6 +133,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
+   void disable_stats() override { stats_all_.enabled = stats_sums_.enabled = false; }
+ 
+   void logMargNullspace();
++  size_t countSeenLandmarks(const OpticalFlowResult& flow) const;
+   Eigen::VectorXd checkMargNullspace() const;
+   Eigen::VectorXd checkMargEigenvalues() const;
+ 
+@@ -201,6 +202,7 @@ class SqrtKeypointVioEstimator : public VioEstimatorBase, public SqrtBundleAdjus
+ 
+   bool take_kf;
+   int frames_after_kf;
++  size_t landmarks_at_kf = 0;  //!< How many landmarks the last keyframe saw
+   size_t frame_count = 0;
+   std::set<int64_t> kf_ids;
+   std::set<int64_t> ltkfs;  // Long term keyframes
+diff --git a/src/utils/vio_config.cpp b/src/utils/vio_config.cpp
+index 59c69a5b..a0ee909a 100644
+--- a/src/utils/vio_config.cpp
++++ b/src/utils/vio_config.cpp
+@@ -77,6 +77,7 @@ VioConfig::VioConfig() {
+   vio_max_kfs = 7;
+   vio_min_frames_after_kf = 5;
+   vio_new_kf_keypoints_thresh = 0.7;
++  vio_keep_kf_ratio = 0;
+ 
+   vio_debug = false;
+   vio_extended_logging = false;
+diff --git a/src/vi_estimator/sqrt_keypoint_vio.cpp b/src/vi_estimator/sqrt_keypoint_vio.cpp
+index 49464d38..94ead09b 100644
+--- a/src/vi_estimator/sqrt_keypoint_vio.cpp
++++ b/src/vi_estimator/sqrt_keypoint_vio.cpp
+@@ -47,6 +47,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ 
+ #include <basalt/linearization/linearization_base.hpp>
+ #include <memory>
++#include <unordered_map>
++#include <unordered_set>
+ 
+ #include <tbb/blocked_range.h>
+ #include <tbb/parallel_for.h>
+@@ -466,6 +468,21 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
+       frames_after_kf > config.vio_min_frames_after_kf)
+     take_kf = true;
+ 
++  // In a dim room new points come and go all the time, and with that a head that rests got a new keyframe every few
++  // frames. Each brings points with a barely known distance and drops known ones, which shows as a small jump. Stay
++  // with the last keyframe while the head is near it and enough of the points with a distance are still seen.
++  if (config.vio_keep_kf_ratio > 0 && take_kf && !kf_ids.empty()) {
++    constexpr size_t MIN_SEEN = 15;
++    constexpr double NEAR_M = 0.05, NEAR_RAD = 0.1;
++    const size_t seen = countSeenLandmarks(*opt_flow_meas);
++    const SE3 moved = getPoseStateWithLin(*kf_ids.rbegin()).getPose().inverse() *
++                      frame_states.at(last_state_t_ns).getState().T_w_i;
++    if (seen >= MIN_SEEN && seen >= config.vio_keep_kf_ratio * landmarks_at_kf &&
++        moved.translation().norm() < NEAR_M && moved.so3().log().norm() < NEAR_RAD) {
++      take_kf = false;
++    }
++  }
++
+   if (config.vio_debug) {
+     for (int i = 0; i < NUM_CAMS; i++) {
+       std::cout << "connected[" << i << "] = " << connected[i] << ", "
+@@ -562,6 +579,7 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
+     }
+ 
+     num_points_kf[opt_flow_meas->t_ns] = num_points_added;
++    landmarks_at_kf = countSeenLandmarks(*opt_flow_meas);
+   } else {
+     frames_after_kf++;
+   }
+@@ -695,6 +713,15 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(const OpticalFlowResult::Ptr& op
+   return true;
+ }
+ 
++template <class Scalar_>
++size_t SqrtKeypointVioEstimator<Scalar_>::countSeenLandmarks(const OpticalFlowResult& flow) const {
++  std::unordered_set<KeypointId> ids;
++  for (const auto& keypoints : flow.keypoints)
++    for (const auto& kv : keypoints)
++      if (lmdb.landmarkExists(kv.first)) ids.insert(kv.first);
++  return ids.size();
++}
++
+ template <class Scalar_>
+ void SqrtKeypointVioEstimator<Scalar_>::logMargNullspace() {
+   nullspace_marg_data.order = marg_data.order;
+diff --git a/src/vit/vit_tracker.cpp b/src/vit/vit_tracker.cpp
+index 5f3dadff..a5c07712 100644
+--- a/src/vit/vit_tracker.cpp
++++ b/src/vit/vit_tracker.cpp
+@@ -178,6 +178,7 @@ struct Tracker::Implementation {
+         const long requested = std::strtol(value, &end, 10);
+         if (end != value && *end == '\0' && requested >= 1 && requested <= 4) num_threads = int(requested);
+       }
++      if (const char *value = std::getenv("BASALT_KEEP_KF")) vio_config.vio_keep_kf_ratio = float(std::atof(value));
+       cout << "Basalt max parallelism=" << num_threads << "\n";
+       tbb_global_control =
+           std::make_unique<tbb::global_control>(tbb::global_control::max_allowed_parallelism, num_threads);

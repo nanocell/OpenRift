@@ -1,0 +1,215 @@
+From a6baa424fbf3eb0a13308c6749269a5a0550e4e6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 01:36:34 +0200
+Subject: [PATCH 12/12] Keep correcting the pose when a single landmark goes
+ wrong
+
+A landmark whose position is almost unknown could make the predicted gain NaN, or move so far
+that its own error had the whole step refused. All poses then stayed at what the motion sensor
+says, for as long as that landmark existed: the view slid away and jumped back at the end.
+
+- A landmark without a finite step is left out of the step.
+- After a step, a landmark that fits worse than before goes back to where it was
+  (vio_undo_bad_landmark_steps).
+- The damping starts afresh for each picture.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../landmark_block_abs_dynamic.hpp            |  9 +++
+ include/basalt/utils/vio_config.h             |  1 +
+ include/basalt/vi_estimator/ba_base.h         |  4 ++
+ .../basalt/vi_estimator/landmark_database.h   |  7 +++
+ src/utils/vio_config.cpp                      |  1 +
+ src/vi_estimator/ba_base.cpp                  | 56 +++++++++++++++++++
+ src/vi_estimator/sqrt_keypoint_vio.cpp        |  4 ++
+ src/vit/vit_tracker.cpp                       |  1 +
+ 8 files changed, 83 insertions(+)
+
+diff --git a/include/basalt/linearization/landmark_block_abs_dynamic.hpp b/include/basalt/linearization/landmark_block_abs_dynamic.hpp
+index 9c7145d8..603b94be 100644
+--- a/include/basalt/linearization/landmark_block_abs_dynamic.hpp
++++ b/include/basalt/linearization/landmark_block_abs_dynamic.hpp
+@@ -273,6 +273,14 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
+ 
+     Vec3 inc = -Q1Jl.solve(Q1Jr + Q1Jp * pose_inc);
+ 
++    // A determinant that is almost zero gives numbers that are too large for a float. One such landmark would make
++    // l_diff NaN, and then every step for all poses is refused for as long as the landmark exists. The pose is the
++    // motion sensor's alone for seconds, slides away, and jumps back at the end.
++    if (BASALT_UNLIKELY(!inc.array().isFinite().all())) {
++      std::cout << "WARNING: no finite step, skipping backsubstitution for lm: " << *lm_ptr << std::endl;
++      return;
++    }
++
+     // We want to compute the model cost change. The model function is
+     //
+     //     L(inc) = F(x) + inc^T J^T r + 0.5 inc^T J^T J inc
+@@ -317,6 +325,7 @@ class LandmarkBlockAbsDynamic : public LandmarkBlock<Scalar> {
+ 
+     auto Qr = storage.col(res_idx).head(num_rows - 3);
+     Scalar diff = QJinc.transpose() * (Scalar(0.5) * QJinc + Qr);
++    if (BASALT_UNLIKELY(!std::isfinite(diff))) return;
+     l_diff -= diff;
+ 
+     // Note: scale only after computing model cost change
+diff --git a/include/basalt/utils/vio_config.h b/include/basalt/utils/vio_config.h
+index 9c737302..34fa7024 100644
+--- a/include/basalt/utils/vio_config.h
++++ b/include/basalt/utils/vio_config.h
+@@ -79,6 +79,7 @@ struct VioConfig {
+   int vio_min_frames_after_kf;
+   float vio_new_kf_keypoints_thresh;
+   float vio_keep_kf_ratio;  //!< Not part of config files. See its use in SqrtKeypointVioEstimator::measure. 0 is off
++  bool vio_undo_bad_landmark_steps;  //!< Not part of config files. See undoBadLandmarkSteps
+   bool vio_debug;
+   bool vio_extended_logging;
+ 
+diff --git a/include/basalt/vi_estimator/ba_base.h b/include/basalt/vi_estimator/ba_base.h
+index 02f3c5df..3289a13b 100644
+--- a/include/basalt/vi_estimator/ba_base.h
++++ b/include/basalt/vi_estimator/ba_base.h
+@@ -54,6 +54,10 @@ class BundleAdjustmentBase {
+ 
+   using SE3 = Sophus::SE3<Scalar>;
+ 
++  //! After a step, puts back each landmark that fits worse to the new poses than where it was before the step. The step
++  //! of a landmark whose position is almost unknown can be far off, and its error would have the whole step refused.
++  void undoBadLandmarkSteps();
++
+   void computeError(Scalar& error, std::map<int, std::vector<std::pair<TimeCamId, Scalar>>>* outliers = nullptr,
+                     Scalar outlier_threshold = 0) const;
+ 
+diff --git a/include/basalt/vi_estimator/landmark_database.h b/include/basalt/vi_estimator/landmark_database.h
+index c4fbb882..6f2696b9 100644
+--- a/include/basalt/vi_estimator/landmark_database.h
++++ b/include/basalt/vi_estimator/landmark_database.h
+@@ -79,6 +79,13 @@ struct Landmark {
+     inv_dist = backup_inv_dist;
+   }
+ 
++  //! As it was at the last backup
++  inline Landmark previous() const {
++    Landmark out = *this;
++    out.restore();
++    return out;
++  }
++
+   friend std::ostream& operator<<(std::ostream& os, const Landmark& lm) {
+     os << "Landmark(id=" << lm.id << ", host_kf_id=" << lm.host_kf_id << ")";
+     return os;
+diff --git a/src/utils/vio_config.cpp b/src/utils/vio_config.cpp
+index a0ee909a..8fd31c31 100644
+--- a/src/utils/vio_config.cpp
++++ b/src/utils/vio_config.cpp
+@@ -78,6 +78,7 @@ VioConfig::VioConfig() {
+   vio_min_frames_after_kf = 5;
+   vio_new_kf_keypoints_thresh = 0.7;
+   vio_keep_kf_ratio = 0;
++  vio_undo_bad_landmark_steps = true;
+ 
+   vio_debug = false;
+   vio_extended_logging = false;
+diff --git a/src/vi_estimator/ba_base.cpp b/src/vi_estimator/ba_base.cpp
+index 40c989d0..451a6ba2 100644
+--- a/src/vi_estimator/ba_base.cpp
++++ b/src/vi_estimator/ba_base.cpp
+@@ -203,6 +203,62 @@ void BundleAdjustmentBase<Scalar_>::computeError(Scalar& error,
+   }
+ }
+ 
++template <class Scalar_>
++void BundleAdjustmentBase<Scalar_>::undoBadLandmarkSteps() {
++  std::vector<const std::map<TimeCamId, std::set<LandmarkId>>*> targets;
++  std::vector<TimeCamId> hosts;
++  for (const auto& [tcid, target] : lmdb.getObservations()) {
++    hosts.push_back(tcid);
++    targets.push_back(&target);
++  }
++
++  struct Fit {
++    Landmark<Scalar> before;
++    Scalar error_before = 0, error_after = 0;
++    int seen_before = 0, seen_after = 0;
++  };
++
++  // Each landmark has one host, so the threads don't share any.
++  auto body = [&](const tbb::blocked_range<size_t>& range) {
++    for (size_t r = range.begin(); r != range.end(); ++r) {
++      const TimeCamId& tcid_h = hosts[r];
++      Eigen::aligned_map<LandmarkId, Fit> fits;
++
++      for (const auto& [tcid_t, ids] : *targets[r]) {
++        if (tcid_h == tcid_t) continue;
++        const Mat4 T_t_h = computeRelPose(getPoseStateWithLin(tcid_h.frame_id).getPose(), calib.T_i_c[tcid_h.cam_id],
++                                          getPoseStateWithLin(tcid_t.frame_id).getPose(), calib.T_i_c[tcid_t.cam_id])
++                               .matrix();
++        std::visit(
++            [&, &tcid_t = tcid_t, &ids = ids](const auto& cam) {
++              for (LandmarkId id : ids) {
++                const Landmark<Scalar>& lm = lmdb.getLandmark(id);
++                auto [it, is_new] = fits.try_emplace(id);
++                Fit& fit = it->second;
++                if (is_new) fit.before = lm.previous();
++                auto add = [&](const Landmark<Scalar>& position, Scalar& error, int& seen) {
++                  Vec2 res;
++                  if (!linearizePoint(lm.obs.at(tcid_t), position, T_t_h, cam, res)) return;
++                  const Scalar e = res.norm();
++                  error += e < huber_thresh ? e * e : (2 * e - huber_thresh) * huber_thresh;
++                  seen++;
++                };
++                add(fit.before, fit.error_before, fit.seen_before);
++                add(lm, fit.error_after, fit.seen_after);
++              }
++            },
++            calib.intrinsics[tcid_t.cam_id].variant);
++      }
++
++      for (const auto& [id, fit] : fits) {
++        // Out of sight isn't a better place either.
++        if (fit.seen_after < fit.seen_before || !(fit.error_after <= fit.error_before)) lmdb.getLandmark(id).restore();
++      }
++    }
++  };
++  tbb::parallel_for(tbb::blocked_range<size_t>(0, hosts.size()), body);
++}
++
+ template <class Scalar_>
+ template <class Scalar2>
+ void BundleAdjustmentBase<Scalar_>::get_current_points(Eigen::aligned_vector<Eigen::Matrix<Scalar2, 3, 1>>& points,
+diff --git a/src/vi_estimator/sqrt_keypoint_vio.cpp b/src/vi_estimator/sqrt_keypoint_vio.cpp
+index 94ead09b..7ae0a957 100644
+--- a/src/vi_estimator/sqrt_keypoint_vio.cpp
++++ b/src/vi_estimator/sqrt_keypoint_vio.cpp
+@@ -1303,6 +1303,8 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
+     // - no landmark damping
+     // - outlier removal after 4 iterations?
+     lambda = Scalar(config.vio_lm_lambda_initial);
++    // Without this, refused steps make the damping of the following pictures ever stronger.
++    lambda_vee = initial_vee;
+ 
+     // record stats
+     stats.add("num_cams", this->frame_poses.size()).format("count");
+@@ -1529,6 +1531,8 @@ bool SqrtKeypointVioEstimator<Scalar_>::optimize() {
+           state.applyInc(inc.template segment<POSE_VEL_BIAS_SIZE>(idx));
+         }
+ 
++        if (config.vio_undo_bad_landmark_steps) this->undoBadLandmarkSteps();
++
+         // compute stepsize
+         Scalar step_norminf = inc.array().abs().maxCoeff();
+ 
+diff --git a/src/vit/vit_tracker.cpp b/src/vit/vit_tracker.cpp
+index 134c2d17..012948a6 100644
+--- a/src/vit/vit_tracker.cpp
++++ b/src/vit/vit_tracker.cpp
+@@ -132,6 +132,7 @@ static void apply_options(VioConfig &c, const std::string &text) {
+     OPTION(vio_min_frames_after_kf);
+     OPTION(vio_new_kf_keypoints_thresh);
+     OPTION(vio_keep_kf_ratio);
++    OPTION(vio_undo_bad_landmark_steps);
+     OPTION(vio_max_iterations);
+     OPTION(vio_obs_std_dev);
+     OPTION(vio_obs_huber_thresh);
+-- 
+2.45.1.windows.1
+

@@ -1,0 +1,183 @@
+From 272a53475a03d34e5a86409041d5d661ff1a8f98 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 10:02:10 +0200
+Subject: [PATCH] Reuse the memory of big images, and subsample row by row
+
+New memory for each image had to come from the system each time, and the first write to each page of it took longer than
+what is done with the image. Subsampling gives the same pixels, with loops that the compiler can turn into vector
+instructions.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ include/basalt/image/image.h     | 59 +++++++++++++++++++++++++++++-
+ include/basalt/image/image_pyr.h | 61 +++++++++++++-------------------
+ 2 files changed, 83 insertions(+), 37 deletions(-)
+
+diff --git a/include/basalt/image/image.h b/include/basalt/image/image.h
+index d9d65b2..c90c46a 100644
+--- a/include/basalt/image/image.h
++++ b/include/basalt/image/image.h
+@@ -67,6 +67,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ 
+ #pragma once
+ 
++#include <mutex>
++#include <new>
++#include <vector>
+ #include <memory>
+ 
+ #include <Eigen/Dense>
+@@ -776,8 +779,62 @@ struct Image {
+   BASALT_EXTENSION_IMAGE
+ };
+ 
++/// @brief Keeps the memory of big images for the next one of the same size.
++///
++/// A new image for each frame and camera would get its memory from the system every time, and the first write to each
++/// page of it takes longer than what is done with the image.
++class ImageMemory {
++ public:
++  static void* take(size_t bytes) {
++    if (bytes >= SMALLEST) {
++      ImageMemory& self = instance();
++      std::lock_guard<std::mutex> lock(self.mutex);
++      for (size_t i = self.free.size(); i-- > 0;) {
++        Header* const header = self.free[i];
++        if (header->bytes != bytes) continue;
++        self.free.erase(self.free.begin() + i);
++        return header + 1;
++      }
++    }
++    Header* const header = static_cast<Header*>(::operator new(bytes + sizeof(Header), std::align_val_t(alignof(Header))));
++    header->bytes = bytes;
++    return header + 1;
++  }
++  static void give_back(void* memory) {
++    Header* const header = static_cast<Header*>(memory) - 1;
++    if (header->bytes >= SMALLEST) {
++      ImageMemory& self = instance();
++      std::lock_guard<std::mutex> lock(self.mutex);
++      if (self.free.size() < MOST) {
++        self.free.push_back(header);
++        return;
++      }
++    }
++    ::operator delete(header, std::align_val_t(alignof(Header)));
++  }
++
++ private:
++  struct alignas(64) Header {
++    size_t bytes;
++  };
++  static constexpr size_t SMALLEST = 64 * 1024, MOST = 32;
++
++  // Never destroyed, because images of other static objects may come back after it would have been.
++  static ImageMemory& instance() {
++    static ImageMemory* const self = new ImageMemory();
++    return *self;
++  }
++  ImageMemory() { free.reserve(MOST); }
++
++  std::mutex mutex;
++  std::vector<Header*> free;
++};
++
+ template <class T>
+-using DefaultImageAllocator = std::allocator<T>;
++struct DefaultImageAllocator {
++  T* allocate(size_t n) { return static_cast<T*>(ImageMemory::take(n * sizeof(T))); }
++  void deallocate(T* p, size_t) { ImageMemory::give_back(p); }
++};
+ 
+ /// @brief Image that manages it's own memory, storing a strong pointer to it's
+ /// memory
+diff --git a/include/basalt/image/image_pyr.h b/include/basalt/image/image_pyr.h
+index 8683524..e18d6ff 100644
+--- a/include/basalt/image/image_pyr.h
++++ b/include/basalt/image/image_pyr.h
+@@ -38,6 +38,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ 
+ #pragma once
+ 
++#include <vector>
++
+ #include <basalt/image/image.h>
+ 
+ namespace basalt {
+@@ -69,7 +71,6 @@ class ManagedImagePyr {
+   inline void setFromImage(const ManagedImage<T>& other, size_t num_levels) {
+     orig_w = other.w;
+     image.Reinitialise(other.w + other.w / 2, other.h);
+-    image.Fill(0);
+     lvl_internal(0).CopyFrom(other);
+ 
+     for (size_t i = 0; i < num_levels; i++) {
+@@ -99,42 +100,30 @@ class ManagedImagePyr {
+   static void subsample(const Image<const T>& img, Image<T>& img_sub) {
+     static_assert(std::is_same<T, uint16_t>::value || std::is_same<T, uint8_t>::value);
+ 
+-    constexpr int kernel[5] = {1, 4, 6, 4, 1};
+-
+-    // accumulator
+-    ManagedImage<int> tmp(img_sub.h, img.w);
+-
+-    // Vertical convolution
+-    {
+-      for (int r = 0; r < int(img_sub.h); r++) {
+-        const T* row_m2 = img.RowPtr(std::abs(2 * r - 2));
+-        const T* row_m1 = img.RowPtr(std::abs(2 * r - 1));
+-        const T* row = img.RowPtr(2 * r);
+-        const T* row_p1 = img.RowPtr(border101(2 * r + 1, img.h));
+-        const T* row_p2 = img.RowPtr(border101(2 * r + 2, img.h));
+-
+-        for (int c = 0; c < int(img.w); c++) {
+-          tmp(r, c) = kernel[0] * int(row_m2[c]) + kernel[1] * int(row_m1[c]) + kernel[2] * int(row[c]) +
+-                      kernel[3] * int(row_p1[c]) + kernel[4] * int(row_p2[c]);
+-        }
++    // The weighted sum of five rows, and two pixels of border on each side. Row by row, so that all of it stays in the
++    // cache, and with plain loops that the compiler turns into vector instructions.
++    const int w = int(img.w), h = int(img.h), w_sub = int(img_sub.w), h_sub = int(img_sub.h);
++    std::vector<uint32_t> buffer(w + 4);
++    uint32_t* const sum = buffer.data() + 2;
++
++    for (int r = 0; r < h_sub; r++) {
++      const T* const row_m2 = img.RowPtr(std::abs(2 * r - 2));
++      const T* const row_m1 = img.RowPtr(std::abs(2 * r - 1));
++      const T* const row = img.RowPtr(2 * r);
++      const T* const row_p1 = img.RowPtr(border101(2 * r + 1, h));
++      const T* const row_p2 = img.RowPtr(border101(2 * r + 2, h));
++      for (int c = 0; c < w; c++) {
++        sum[c] = uint32_t(row_m2[c]) + row_p2[c] + 4 * (uint32_t(row_m1[c]) + row_p1[c]) + 6 * uint32_t(row[c]);
+       }
+-    }
+-
+-    // Horizontal convolution
+-    {
+-      for (int c = 0; c < int(img_sub.w); c++) {
+-        const int* row_m2 = tmp.RowPtr(std::abs(2 * c - 2));
+-        const int* row_m1 = tmp.RowPtr(std::abs(2 * c - 1));
+-        const int* row = tmp.RowPtr(2 * c);
+-        const int* row_p1 = tmp.RowPtr(border101(2 * c + 1, tmp.h));
+-        const int* row_p2 = tmp.RowPtr(border101(2 * c + 2, tmp.h));
+-
+-        for (int r = 0; r < int(tmp.w); r++) {
+-          int val_int = kernel[0] * row_m2[r] + kernel[1] * row_m1[r] + kernel[2] * row[r] + kernel[3] * row_p1[r] +
+-                        kernel[4] * row_p2[r];
+-          T val = ((val_int + (1 << 7)) >> 8);
+-          img_sub(c, r) = val;
+-        }
++      sum[-2] = sum[2];
++      sum[-1] = sum[1];
++      sum[w] = sum[border101(w, w)];
++      sum[w + 1] = sum[border101(w + 1, w)];
++
++      T* const out = img_sub.RowPtr(r);
++      for (int c = 0; c < w_sub; c++) {
++        const uint32_t* const at = sum + 2 * c;
++        out[c] = T((at[-2] + at[2] + 4 * (at[-1] + at[1]) + 6 * at[0] + (1 << 7)) >> 8);
+       }
+     }
+   }
+-- 
+2.45.1.windows.1
+

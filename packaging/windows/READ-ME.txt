@@ -1,0 +1,132 @@
+OPEN RIFT S DRIVER FOR STEAMVR
+
+Runs the Oculus Rift S in SteamVR without the Oculus software.
+
+INSTALLED OR STANDALONE
+Both are at https://github.com/nanocell/OpenRift/releases/latest
+OpenRift-Setup.exe installs OpenRift for you only, in %LOCALAPPDATA%\Programs\OpenRift, with an entry in the Start menu.
+OpenRift-Standalone.zip is the same without installing: unpack it, keep the whole folder in one place, because SteamVR
+loads the driver from there, and open OpenRift.exe in it. Both update themselves.
+Another copy of the driver is taken out of SteamVR's list when you install or press "Use the open driver". The room and the
+settings are the same for all copies, so you can go from one to the other and then delete the old folder.
+
+START
+1. Close SteamVR.
+2. Open OpenRift.exe and press "Use the open driver" on the Home page. Windows asks for permission once, to stop the
+   Oculus service.
+3. If a controller does not work, pair it on the Controllers page.
+4. Start SteamVR.
+5. Set your room: keep SteamVR open and press "Start room setup" on the page Room and theme, or use Room Setup in
+   SteamVR's menu. Then put the headset on: it shows the room and asks for the direction you want to face, the floor, and
+   the boundary, which you paint on the floor or skip. To stop without changing your room, press Stop in the app.
+
+THE OPENRIFT APP
+Home says whether everything is ready, and what to do if it is not. USB shows each part of the headset and Windows' power
+saving. The other pages pair controllers, set the room and the theme, and have the settings under Advanced below.
+RiftS-Setup.exe does the same in a console window. The app uses it for room setup, so keep it here.
+
+UPDATES
+The version is a semantic version: the last number goes up for corrections, the middle one for something new, and the first
+one when something you rely on changes. The app looks for a newer version on GitHub when it starts and every six hours
+while it is open, but not while SteamVR runs. It downloads and checks the files, and installs them when you press the
+button. If that fails, the old files come back. Your room and your settings are not in this folder and stay as they are.
+In a folder that is a git clone of the branch "package" the app uses git, with the access to GitHub that git has on this
+PC. In any other folder, installed or standalone, it uses the releases at
+https://github.com/nanocell/OpenRift
+
+MENU IN THE HEADSET
+Press the Oculus button on the right controller, also during a game. The OpenRift menu shows the status and battery
+levels, changes the theme, shows and changes the guardian, and starts the room setup. Press the button again to close it.
+While it is open the game does not get your triggers, buttons and sticks, but it is not paused. The menu button on the left
+controller opens SteamVR's own menu as before.
+Tracking shows how well the headset follows your head: the delay, pictures that were left out, small jumps, the light in
+your room and what each camera sees.
+
+USB POWER SAVING
+The USB page shows whether Windows saves power on USB, which can make the headset drop out. There you see the details for
+the controller the headset is on, turn it off, or put the old settings back.
+USB 3 link power saving and selective suspend are settings of the power plan, so they apply to all USB controllers.
+
+THEME
+When no game runs you stand on a low-poly island with a sea turtle, fish and birds. Use the page
+Room and theme to choose the island, a dark floor grid, SteamVR Home or the island without movement. SteamVR Home covers the others, so
+choosing one of those switches Home off, also the first time the driver runs. To SteamVR the moving island is a game: it
+closes when you start another one and comes back some seconds after you leave that. If it fails three times, the island
+without movement stays until SteamVR starts again. A background picture that you set in SteamVR yourself stays until you choose a theme here. SteamVR keeps
+the theme when you go back to Oculus, so choose SteamVR Home first if you want Home there.
+
+ON THE ISLAND
+To go somewhere else on the sand or the jetty, push a thumbstick forward, aim with that controller and let the stick go.
+Push a thumbstick to the left or right to turn around, an eighth of a circle each time.
+A controller that you pick up becomes a hand, whose fingers follow the trigger, the grip and your thumb. When you put it
+down it looks like a controller again after a few seconds.
+The line is blue where you can go and red where you cannot. Only the island moves around you: your room and its boundary
+stay where they are. Walk up to the turtle and stroke its shell or its head with your hand, and see what it does.
+Set the volume of the sea, the birds and the turtle under Theme in the OpenRift menu, or on the page Room and theme of
+the app. The sounds are calculated by the driver, and stop with the island when a game starts.
+
+ADVANCED
+Use the page Advanced of the app, or Advanced in the OpenRift menu, for ways around what SteamVR does by itself.
+
+"Close SteamVR's menu when it opens by itself" is on unless you switch it off. SteamVR opens its menu when it starts,
+and Steam opens it after some games have loaded, such as Beat Saber. The driver then closes it with one press of the
+left menu button. It leaves the menu alone when you opened it yourself.
+
+"Force VR View Window open on start" is off unless you switch it on. VR View is SteamVR's window on the PC that shows
+what you see in the headset, and SteamVR often forgets that it was open. With this on, it opens every time SteamVR
+starts. You can still close it until the next start.
+
+"Start the island before your room is recognized" is on unless you switch it off. The island then comes as soon as head
+tracking runs, and the cameras look for your room meanwhile. SteamVR's boundary is hidden until its place is known, so
+mind the walls for the first seconds. With this off, you see "..." until the room is recognized, for 20 seconds at most.
+Games always wait like that.
+
+GO BACK TO OCULUS
+Close SteamVR, open OpenRift.exe and press "Go back to Oculus". This removes the driver from SteamVR and starts the Oculus
+service the way it was set before. Do this before you move or delete this folder.
+
+REMOVE OPENRIFT
+If you installed it, close SteamVR and remove OpenRift under Installed apps in Windows' settings. SteamVR gets its own
+background and its Home back. You choose whether to go back to Oculus, to put the USB power settings back, and to delete
+your room, settings, logs and recordings too.
+If you use the standalone version, press "Go back to Oculus" and then delete the folder.
+
+While the Oculus service runs, this driver stays inactive. The two never use the headset at the same time.
+
+TUNING
+In the OpenRift menu, open Advanced and then Tuning to change values of the driver while you play. Nothing changes until
+you press Apply. Changes that wait for it are yellow, with the value in use below, and "Drop changes" takes them back.
+Below the values the page says what happens after Apply, and when the new ones are in use. Some start head tracking again.
+Set 1 and Set 2 are for comparing: choose one and press Apply. The dot is on the one that was applied. Close the menu to
+look, and press the button again within ten minutes to be back on that page. The values stay after a restart.
+
+RECORD THE CAMERAS
+This is for finding out why tracking slips. In the OpenRift menu, open Advanced and choose to record the cameras.
+"Guided" takes four minutes and starts when you press the Oculus button. A sign and a beep tell you what to do in each
+of nine steps, with some seconds to get ready for it. In the last two the headset lies on the table. "Free" records
+whatever you do for three minutes, also in a game. Recording stops by itself, or when you press the Oculus button.
+Nothing is recorded unless you start it here.
+
+Recordings are in %LOCALAPPDATA%\monado\recordings. Guided takes up to 9.7 GB and starts only with 13 GB free on that
+disk. Free takes up to 7.8 GB and needs 11 GB. They have pictures of you and your room, and stay on this PC: nothing
+sends them anywhere. The same page deletes all recordings.
+
+bin\win64\RiftS-Replay.exe runs the newest recording through head tracking again and measures how steady it is. Run it in a
+command window, best with SteamVR closed: --info shows what is in the recording, --fit checks the calibration of the
+cameras, --group 1 compares settings, and --help lists the rest.
+
+IF SOMETHING GOES WRONG
+The logs are in %LOCALAPPDATA%\monado:
+  rift-s-driver.log, rift-s-driver.old.log   the driver, this run and the one before
+  rift-s-guard.log                           Room Setup
+  rift-s-island.log, rift-s-island-moving.log   the island, and the dark view with "..." at the start
+  rift-s-menu.log                            the menu in the headset, since SteamVR was started
+SteamVR's own log is vrserver.txt in Steam's logs folder.
+
+Close SteamVR and run bin\win64\RiftS-Check.exe in a command window to start the headset without SteamVR and see
+what works.
+
+Your saved room is in the same folder. Nothing here is sent anywhere.
+
+By Van Aarde Krynauw.
+Based on rift-s-linux and Monado (BSL-1.0) and Basalt (BSD-3-Clause). See the licenses folder.

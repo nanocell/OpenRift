@@ -1,0 +1,118 @@
+Build Basalt as a DLL on Windows with clang-cl.
+
+Applies after 0005 and before 0006. Not tried on Linux.
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3066894d..898c3f1d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -99,7 +99,10 @@ if(NOT CXX_MARCH)
+   set(CXX_MARCH native)
+ endif()
+ 
+-if(NOT APPLE OR NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
++if(MSVC)
++  set(BASALT_MSVC_ARCH "AVX2" CACHE STRING "Argument of /arch, decides the alignment of all Eigen types")
++  set(BASALT_MARCH_FLAGS "/arch:${BASALT_MSVC_ARCH}")
++elseif(NOT APPLE OR NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
+   set(BASALT_MARCH_FLAGS "-march=${CXX_MARCH}")
+ else()
+   message(STATUS "Running on Apple ${CMAKE_SYSTEM_PROCESSOR}. Disabled -march flag.")
+@@ -127,6 +130,16 @@ set(CMAKE_CXX_FLAGS_ASANRELWITHDEBINFO
+     "${CMAKE_CXX_FLAGS_RELWITHDEBINFO} -fno-omit-frame-pointer -fsanitize=undefined -fsanitize=address"
+ )
+ set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG") # cmake default: "-O3 -DNDEBUG"
++if(MSVC)
++  # clang-cl and cl. Keep debug information in optimized builds, it ends up in a separate PDB.
++  set(CMAKE_CXX_FLAGS_DEBUG "/Od /Z7 -DEIGEN_INITIALIZE_MATRICES_BY_NAN")
++  set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "/O2 /Ob3 /Z7 -DNDEBUG")
++  set(CMAKE_CXX_FLAGS_RELEASE "/O2 /Ob3 -DNDEBUG")
++  if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
++    string(APPEND CMAKE_CXX_FLAGS_RELWITHDEBINFO " /clang:-O3")
++    string(APPEND CMAKE_CXX_FLAGS_RELEASE " /clang:-O3")
++  endif()
++endif()
+ set(CMAKE_CXX_FLAGS_CIDEBUG "-O0 -DEIGEN_INITIALIZE_MATRICES_BY_NAN") # CI version with no debug symbols
+ set(CMAKE_CXX_FLAGS_CIRELWITHDEBINFO "-O3 -DEIGEN_INITIALIZE_MATRICES_BY_NAN") # CI version with no debug symbols
+ 
+@@ -141,13 +154,20 @@ if(TOTAL_MEMORY LESS 16000000)
+ endif()
+ 
+ # base set of compile flags
+-set(BASALT_CXX_FLAGS "-Wall -Wextra -ftemplate-backtrace-limit=0")
++if(MSVC)
++  # -Wall would mean every warning there is.
++  set(BASALT_CXX_FLAGS "/W3 /EHsc /bigobj /utf-8")
++else()
++  set(BASALT_CXX_FLAGS "-Wall -Wextra -ftemplate-backtrace-limit=0")
++endif()
+ 
+ # For avoiding libfmt >9 issues, see https://github.com/strasdat/Sophus/issues/366#issuecomment-1229178088
+ add_definitions(-DFMT_DEPRECATED_OSTREAM=1)
+ 
+ # clang-specific compile flags
+-if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
++if(MSVC)
++  # Has none of the options below.
++elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+   set(BASALT_CXX_FLAGS "${BASALT_CXX_FLAGS} -fcolor-diagnostics")
+ 
+   #   - Added TBB_USE_GLIBCXX_VERSION macro to specify the version of GNU
+@@ -219,8 +239,11 @@ elseif(UNIX)
+   endif()
+ 
+ elseif(WIN32)
+-  add_compile_options(-Wno-c++11-narrowing)
+-  add_compile_options(-Wno-deprecated)
++  add_definitions(-D_USE_MATH_DEFINES -DNOMINMAX)
++  if(NOT MSVC OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
++    add_compile_options(-Wno-c++11-narrowing)
++    add_compile_options(-Wno-deprecated)
++  endif()
+ endif()
+ 
+ # OpenMP option and compile flags
+@@ -542,7 +565,13 @@ endif(NOT BASALT_BUILD_SHARED_LIBRARY_ONLY)
+ configure_file(${CMAKE_CURRENT_LIST_DIR}/cmake_modules/basalt.map.in ${CMAKE_CURRENT_BINARY_DIR}/basalt.map @ONLY)
+ 
+ # Export only the VIT interface symbols
+-if(NOT APPLE)
++if(WIN32)
++  target_sources(basalt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules/basalt.def)
++  if(NOT MSVC)
++    target_link_options(basalt PRIVATE -static)
++  endif()
++  set_target_properties(basalt PROPERTIES PREFIX "")
++elseif(NOT APPLE)
+   set_target_properties(
+     ${PROJECT_NAME}
+     PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/basalt.map
+diff --git a/cmake_modules/basalt.def b/cmake_modules/basalt.def
+new file mode 100644
+index 00000000..0dcd2196
+--- /dev/null
++++ b/cmake_modules/basalt.def
+@@ -0,0 +1,23 @@
++EXPORTS
++  vit_api_get_version
++  vit_pose_destroy
++  vit_pose_get_data
++  vit_pose_get_features
++  vit_pose_get_timing
++  vit_tracker_add_camera_calibration
++  vit_tracker_add_imu_calibration
++  vit_tracker_create
++  vit_tracker_destroy
++  vit_tracker_enable_extension
++  vit_tracker_get_enabled_extensions
++  vit_tracker_get_supported_extensions
++  vit_tracker_get_timing_titles
++  vit_tracker_has_image_format
++  vit_tracker_is_running
++  vit_tracker_pop_pose
++  vit_tracker_push_img_sample
++  vit_tracker_push_imu_sample
++  vit_tracker_reset
++  vit_tracker_start
++  vit_tracker_stop
++  vit_tracker_supports_safe_recreation

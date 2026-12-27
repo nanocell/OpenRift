@@ -1,0 +1,100 @@
+From d852354686038d896db38809f4edd108c824bac7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 01:16:11 +0200
+Subject: [PATCH 11/12] Option to change the settings, for comparing them on a
+ recording
+
+BASALT_OPTIONS="vio_max_kfs=10,optical_flow_epipolar_error=0.01". Unknown names are refused.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/vit/vit_tracker.cpp | 59 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 59 insertions(+)
+
+diff --git a/src/vit/vit_tracker.cpp b/src/vit/vit_tracker.cpp
+index a5c07712..134c2d17 100644
+--- a/src/vit/vit_tracker.cpp
++++ b/src/vit/vit_tracker.cpp
+@@ -57,6 +57,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ #include <cstdio>
+ #include <cstdlib>
+ #include <memory>
++#include <sstream>
++#include <stdexcept>
+ #include <string>
+ #include <thread>
+ 
+@@ -91,6 +93,62 @@ static std::array timing_titles = {
+ 
+ namespace basalt::vit_implementation {
+ 
++//! Changes any of these settings from a text like "vio_max_states=5,optical_flow_epipolar_error=0.01", for comparing
++//! settings on a recording. An unknown name or a value that isn't a number is an error, never something else than asked.
++static void apply_options(VioConfig &c, const std::string &text) {
++  std::stringstream options(text);
++  std::string option;
++  while (std::getline(options, option, ',')) {
++    if (option.empty()) continue;
++    const size_t equals = option.find('=');
++    const std::string name = option.substr(0, equals), value = equals == option.npos ? "" : option.substr(equals + 1);
++    char *end = nullptr;
++    const double number = std::strtod(value.c_str(), &end);
++    if (value.empty() || *end != '\0') throw std::invalid_argument("Basalt option without a number: " + option);
++    bool known = false;
++#define OPTION(NAME) \
++  if (name == #NAME) c.NAME = static_cast<decltype(c.NAME)>(number), known = true
++    OPTION(optical_flow_detection_grid_size);
++    OPTION(optical_flow_detection_num_points_cell);
++    OPTION(optical_flow_detection_min_threshold);
++    OPTION(optical_flow_detection_max_threshold);
++    OPTION(optical_flow_detection_nonoverlap);
++    OPTION(optical_flow_max_recovered_dist2);
++    OPTION(optical_flow_max_iterations);
++    OPTION(optical_flow_levels);
++    OPTION(optical_flow_epipolar_error);
++    OPTION(optical_flow_skip_frames);
++    OPTION(optical_flow_matching_guess_type);
++    OPTION(optical_flow_matching_default_depth);
++    OPTION(optical_flow_image_safe_radius);
++    OPTION(optical_flow_recall_enable);
++    OPTION(optical_flow_recall_all_cams);
++    OPTION(optical_flow_recall_num_points_cell);
++    OPTION(optical_flow_recall_over_tracking);
++    OPTION(optical_flow_recall_update_patch_viewpoint);
++    OPTION(optical_flow_recall_max_patch_dist);
++    OPTION(vio_max_states);
++    OPTION(vio_max_kfs);
++    OPTION(vio_min_frames_after_kf);
++    OPTION(vio_new_kf_keypoints_thresh);
++    OPTION(vio_keep_kf_ratio);
++    OPTION(vio_max_iterations);
++    OPTION(vio_obs_std_dev);
++    OPTION(vio_obs_huber_thresh);
++    OPTION(vio_min_triangulation_dist);
++    OPTION(vio_init_pose_weight);
++    OPTION(vio_init_ba_weight);
++    OPTION(vio_init_bg_weight);
++    OPTION(vio_marg_lost_landmarks);
++    OPTION(vio_fix_long_term_keyframes);
++    OPTION(vio_kf_marg_feature_ratio);
++    OPTION(vio_kf_marg_criteria);
++#undef OPTION
++    if (!known) throw std::invalid_argument("Unknown Basalt option: " + name);
++    std::cout << "Basalt option " << name << "=" << number << "\n";
++  }
++}
++
+ using std::cout;
+ using std::make_shared;
+ using std::make_unique;
+@@ -179,6 +237,7 @@ struct Tracker::Implementation {
+         if (end != value && *end == '\0' && requested >= 1 && requested <= 4) num_threads = int(requested);
+       }
+       if (const char *value = std::getenv("BASALT_KEEP_KF")) vio_config.vio_keep_kf_ratio = float(std::atof(value));
++      if (const char *value = std::getenv("BASALT_OPTIONS")) apply_options(vio_config, value);
+       cout << "Basalt max parallelism=" << num_threads << "\n";
+       tbb_global_control =
+           std::make_unique<tbb::global_control>(tbb::global_control::max_allowed_parallelism, num_threads);
+-- 
+2.45.1.windows.1
+

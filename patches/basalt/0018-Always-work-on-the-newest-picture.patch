@@ -1,0 +1,110 @@
+From 415c1c7899f9ef425cfb0da210018cbcd2745351 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 10:02:09 +0200
+Subject: [PATCH 18/18] Always work on the newest picture
+
+A picture that the front end worked on while the back end was busy became old in the queue between them. Now the front end
+only starts when the back end has taken the last result, and gets the newest picture that there is by then. Older ones are
+left out, and the motion samples between them are kept.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../optical_flow/frame_to_frame_optical_flow.h     |  2 ++
+ include/basalt/optical_flow/optical_flow.h         | 14 ++++++++++++++
+ src/vi_estimator/sqrt_keypoint_vio.cpp             |  1 +
+ src/vi_estimator/sqrt_keypoint_vo.cpp              |  1 +
+ 4 files changed, 18 insertions(+)
+
+diff --git a/include/basalt/optical_flow/frame_to_frame_optical_flow.h b/include/basalt/optical_flow/frame_to_frame_optical_flow.h
+index 36870478..ac067b36 100644
+--- a/include/basalt/optical_flow/frame_to_frame_optical_flow.h
++++ b/include/basalt/optical_flow/frame_to_frame_optical_flow.h
+@@ -124,6 +124,7 @@ class FrameToFrameOpticalFlow final : public OpticalFlowTyped<Scalar, Pattern> {
+     OpticalFlowInput::Ptr img;
+ 
+     while (true) {
++      wait_until_taken();
+       input_img_queue.pop(img);
+ 
+       if (img == nullptr) {
+@@ -285,6 +286,7 @@ class FrameToFrameOpticalFlow final : public OpticalFlowTyped<Scalar, Pattern> {
+ 
+     if (output_queue && frame_counter % config.optical_flow_skip_frames == 0) {
+       transforms->input_images->addTime("frontend_keypoints_pushed");
++      last_taken = transforms->taken.get_future();
+       output_queue->push(transforms);
+     }
+ 
+diff --git a/include/basalt/optical_flow/optical_flow.h b/include/basalt/optical_flow/optical_flow.h
+index 6ed47d43..c8787766 100644
+--- a/include/basalt/optical_flow/optical_flow.h
++++ b/include/basalt/optical_flow/optical_flow.h
+@@ -35,6 +35,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ #pragma once
+ 
+ #include <chrono>
++#include <future>
+ #include <memory>
+ #include <thread>
+ #include <utility>
+@@ -127,6 +128,8 @@ struct OpticalFlowResult {
+   std::vector<KeypointResponses> keypoint_responses;
+ 
+   OpticalFlowInput::Ptr input_images;
++
++  std::promise<void> taken;  //!< Kept by whoever takes this out of the queue, see OpticalFlowBase::wait_until_taken
+ };
+ 
+ class OpticalFlowBase {
+@@ -150,6 +153,16 @@ class OpticalFlowBase {
+ 
+   void start() { processing_thread.reset(new std::thread(&OpticalFlowBase::processingLoop, this)); }
+ 
++  //! Waits until the last result is being worked on. Only then it is time for the next picture, the newest one that there
++  //! is by then: one that is worked on before would become old while its result waits.
++  void wait_until_taken() {
++    // Whoever empties the queue without working on the results doesn't keep the promise.
++    while (last_taken.valid() && output_queue && !output_queue->empty()) {
++      if (last_taken.wait_for(std::chrono::milliseconds(20)) == std::future_status::ready) break;
++    }
++    last_taken = {};
++  }
++
+   virtual inline void drain_input_queues() {
+     while (!input_img_queue.empty()) {
+       OpticalFlowInput::Ptr _;
+@@ -192,6 +205,7 @@ class OpticalFlowBase {
+   VioConfig config;
+ 
+   OpticalFlowResult::Ptr transforms;
++  std::future<void> last_taken;
+   std::shared_ptr<std::thread> processing_thread;
+   std::shared_ptr<std::vector<ManagedImagePyr<uint16_t>>> old_pyramid;
+   std::shared_ptr<std::vector<ManagedImagePyr<uint16_t>>> pyramid;
+diff --git a/src/vi_estimator/sqrt_keypoint_vio.cpp b/src/vi_estimator/sqrt_keypoint_vio.cpp
+index 544e43c2..499dd360 100644
+--- a/src/vi_estimator/sqrt_keypoint_vio.cpp
++++ b/src/vi_estimator/sqrt_keypoint_vio.cpp
+@@ -256,6 +256,7 @@ void SqrtKeypointVioEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg_, c
+       }
+ 
+       if (curr_frame == nullptr) break;
++      curr_frame->taken.set_value();
+       curr_frame->input_images->addTime("backend_keypoints_received");
+       curr_frame->input_images->state_reset = reset_performed;
+ 
+diff --git a/src/vi_estimator/sqrt_keypoint_vo.cpp b/src/vi_estimator/sqrt_keypoint_vo.cpp
+index 46f3a47a..ca45035d 100644
+--- a/src/vi_estimator/sqrt_keypoint_vo.cpp
++++ b/src/vi_estimator/sqrt_keypoint_vo.cpp
+@@ -201,6 +201,7 @@ void SqrtKeypointVoEstimator<Scalar_>::initialize(const Eigen::Vector3d& bg, con
+       }
+ 
+       if (curr_frame == nullptr) break;
++      curr_frame->taken.set_value();
+       curr_frame->input_images->addTime("backend_keypoints_received");
+       curr_frame->input_images->state_reset = reset_performed;
+ 
+-- 
+2.45.1.windows.1
+

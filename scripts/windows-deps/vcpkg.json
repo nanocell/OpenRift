@@ -1,0 +1,16 @@
+{
+  "name": "openrift-deps",
+  "version-string": "1",
+  "builtin-baseline": "2b65c20fc66eda893aa15a15a453c3cf09500b19",
+  "dependencies": [
+    { "name": "opencv4", "default-features": false,
+      "features": ["calib3d", "fs", "highgui", "intrinsics", "jpeg", "png", "thread", "win32ui"] },
+    "eigen3",
+    "fmt",
+    { "name": "tbb", "default-features": false },
+    "cjson",
+    "vulkan-headers",
+    "pthreads",
+    "wil"
+  ]
+}
