@@ -51,6 +51,7 @@ Ui::begin(ID2D1RenderTarget *t)
 {
 	target = t;
 	zones.clear();
+	tip_words.clear();
 	moving = false;
 	brush.Reset();
 	target->CreateSolidColorBrush(colour::kText, brush.GetAddressOf());
@@ -62,6 +63,16 @@ Ui::begin(ID2D1RenderTarget *t)
 void
 Ui::end()
 {
+	if (!tip_words.empty()) {
+		const auto size = target->GetSize();
+		const float width = std::ceil(width_of(tip_words, 14)) + 28, height = 36;
+		Rect r{std::max(std::min(tip_at.x, size.width - width - 8), 8.f), tip_at.bottom() + 4, width, height};
+		if (r.bottom() > size.height - 8)
+			r.y = tip_at.y - 4 - height;
+		box(r, colour::kDark, 8);
+		frame(r, colour::kWarn, 1, 8);
+		text(tip_words, r, 14, colour::kText, false, Align::Middle);
+	}
 	brush.Reset();
 	target = nullptr;
 }
@@ -209,6 +220,20 @@ Ui::zone(const std::string &name, Rect r, std::function<void()> press, float rad
 	if (show_focus && focus == name)
 		frame(r.inset(-3, -3), colour::kText, 2, radius + 3);
 	return hover == name;
+}
+
+void
+Ui::tip(const std::string &name, Rect r, Rect at, const std::string &words)
+{
+	const size_t before = zones.size();
+	const bool lit = zone(name, r, [] {});
+	if (zones.size() == before)
+		return; // Scrolled away.
+	zones.back().tip = true;
+	if (lit || (show_focus && focus == name)) {
+		tip_words = words;
+		tip_at = at;
+	}
 }
 
 float

@@ -15,6 +15,7 @@
 #include "openvr.h"
 #include "os/os_file.h"
 #include "os/os_time.h"
+#include "util/u_private.h"
 #include "ovrd_roomsetup_floor.hpp"
 #include "ovrd_world_status.hpp"
 #include "../../drivers/rift_s/rift_s_world_control.h"
@@ -47,11 +48,13 @@ log_line(const char *format, ...)
 {
 	SYSTEMTIME now;
 	GetLocalTime(&now);
-	fprintf(stderr, "%02d:%02d:%02d.%03d guard: ", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+	char text[2048] = {};
 	va_list arguments;
 	va_start(arguments, format);
-	vfprintf(stderr, format, arguments);
+	vsnprintf(text, sizeof(text), format, arguments);
 	va_end(arguments);
+	u_private_mask(text, sizeof(text)); // Logs get posted publicly.
+	fprintf(stderr, "%02d:%02d:%02d.%03d guard: %s", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, text);
 }
 
 /*

@@ -385,9 +385,12 @@ get(const std::wstring &url, const std::function<void(const char *, size_t)> &pi
 class Releases : public Source
 {
 	const std::wstring latest_url;
+	const std::optional<Version> installed;
 
 public:
-	explicit Releases(std::wstring url) : latest_url(std::move(url)) {}
+	explicit Releases(std::wstring url, std::optional<Version> version = {})
+	    : latest_url(std::move(url)), installed(std::move(version))
+	{}
 
 	std::string
 	name() const override
@@ -418,10 +421,7 @@ public:
 			throw runtime_error("The newest release on GitHub has no version number.");
 		Offer offer;
 		offer.version = *version;
-		std::istringstream body(word(json.get(), "body"));
-		for (std::string line; std::getline(body, line);)
-			if (line = trimmed(line); !line.empty())
-				offer.news.push_back(line);
+		offer.news = release_news(word(json.get(), "body"), installed);
 		const cJSON *asset = nullptr;
 		cJSON_ArrayForEach(asset, cJSON_GetObjectItemCaseSensitive(json.get(), "assets"))
 		{
@@ -517,13 +517,13 @@ source_for(const fs::path &driver)
 	std::error_code error;
 	if (fs::exists(driver / ".git", error))
 		return std::make_unique<Git>(driver);
-	return releases_from(kLatestRelease);
+	return releases_from(kLatestRelease, version_of(driver));
 }
 
 std::unique_ptr<Source>
-releases_from(const std::wstring &latest_url)
+releases_from(const std::wstring &latest_url, const std::optional<Version> &installed)
 {
-	return std::make_unique<Releases>(latest_url);
+	return std::make_unique<Releases>(latest_url, installed);
 }
 
 std::optional<Version>

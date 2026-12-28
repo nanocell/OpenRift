@@ -9,6 +9,7 @@
  */
 
 #include "util/u_logging.h"
+#include "util/u_private.h"
 #include "xrt/xrt_config_os.h"
 #include "xrt/xrt_config_build.h"
 
@@ -418,6 +419,11 @@ do_print(const char *file, int line, const char *func, enum u_logging_level leve
 	 */
 	assert(storage[printed] == '\0');
 
+#ifdef XRT_OS_WINDOWS
+	// What a console shows gets posted publicly, like the logs.
+	u_private_mask(storage, sizeof(storage) - 1);
+	printed = (int)strlen(storage);
+#endif
 
 #ifdef XRT_OS_ANDROID
 	android_LogPriority prio = u_log_convert_priority(level);

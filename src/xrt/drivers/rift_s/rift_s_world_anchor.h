@@ -39,6 +39,7 @@ struct rift_s_world_anchor_result
 	const char *rejection; // Static diagnostic string, NULL on success.
 	bool recorded, relocalized;
 	bool searched_near; // By rift_s_world_anchor_find_near, and not in the whole map.
+	bool with_learned;  // Views from rift_s_world_anchor_learn took part.
 	float held_back_m;  // How far the expected place moved the answer of the matches alone.
 };
 
@@ -81,6 +82,21 @@ rift_s_world_anchor_find_near(struct rift_s_world_anchor *anchor,
                               const struct xrt_pose *expected_world_from_imu,
                               float expected_error_m,
                               struct rift_s_world_anchor_result *result);
+
+// Learns how the room looks from here now, such as in the evening when the room setup was made in daylight. The map stays
+// as it is: learned views help to recognise the room where its own landmarks don't suffice. Only for a head that has been
+// tracked in the known room for a while, and only where the map's own landmarks confirm the place on this picture set,
+// so that errors can't add up. True if the view was added. Otherwise result->rejection says why it wasn't needed or safe.
+bool
+rift_s_world_anchor_learn(struct rift_s_world_anchor *anchor,
+                          const struct xrt_frame *const frames[],
+                          uint32_t camera_count,
+                          const struct xrt_quat *raw_attitude,
+                          const struct xrt_pose *world_from_imu,
+                          struct rift_s_world_anchor_result *result);
+// They have a file next to the map and are loaded, cleared and reloaded with it. A new room setup makes them void.
+bool
+rift_s_world_anchor_save_learned(struct rift_s_world_anchor *anchor);
 
 // Worker-owned: none of these functions are thread safe. No frame references are retained.
 // An absent/invalid file creates an empty map, never a nominal world alignment.

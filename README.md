@@ -14,7 +14,7 @@ OpenRift has been used with **one headset, on one Windows 10 PC**. Expect rough 
 - The programs are not signed, so Windows SmartScreen may warn you when you open them.
 - Games that need the Oculus software do not work. OpenRift is for SteamVR.
 
-Please [open an issue](https://github.com/nanocell/OpenRift/issues) and say what worked and what did not. Logs can contain folder names and details of your PC, so look through them before you post them. Never post recordings from the cameras: they show you and your room.
+Please [open an issue](https://github.com/nanocell/OpenRift/issues) and say what worked and what did not. **Update to 0.53.0 or newer before you post a log, and start SteamVR twice with it.** Logs of 0.52.0 and older contain the serial number of your headset, the IDs of your controllers and your Windows user name, and the second start overwrites the last of them. Share only files that end in `.log`, never the whole folder, and look through them first. Never post recordings from the cameras: they show you and your room.
 
 ## What it does
 

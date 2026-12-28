@@ -21,6 +21,7 @@
 #include "util/u_misc.h"
 #include "util/u_debug.h"
 #include "util/u_logging.h"
+#include "util/u_private.h"
 #include "util/u_system_helpers.h"
 #include "util/u_trace_marker.h"
 
@@ -164,6 +165,8 @@ rift_s_open_system_impl(struct xrt_builder *xb,
 	if (result < 0) {
 		RIFT_S_WARN("Could not read Rift S serial number from USB");
 		snprintf((char *)hmd_serial_no, XRT_DEVICE_NAME_LEN, "Unknown");
+	} else {
+		u_private_add((const char *)hmd_serial_no, "<headset serial>");
 	}
 
 	xret = xrt_prober_unlock_list(xp, &xpdevs);

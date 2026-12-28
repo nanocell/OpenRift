@@ -19,6 +19,8 @@
 #include "rift_s_room.hpp"
 #include "rift_s_system.hpp"
 
+#include "util/u_private.h"
+
 #include "openvr.h"
 #include "../../state_trackers/steamvr_drv/ovrd_dashboard.hpp"
 #include "../../state_trackers/steamvr_drv/ovrd_early_start.hpp"
@@ -157,7 +159,7 @@ struct Actions
 {
 	std::function<void(Fix)> fix = [](Fix) {};
 	std::function<void()> use_oculus = [] {}, restore_power = [] {}, refresh = [] {}, room_setup = [] {}, stop = [] {},
-	                      check_update = [] {}, install_update = [] {}, open_logs = [] {}, close_notice = [] {};
+	                      check_update = [] {}, install_update = [] {}, open_logs = [] {}, open_project = [] {}, close_notice = [] {};
 	std::function<void(uint32_t)> pair = [](uint32_t) {};
 	std::function<void(const Choices &)> choose = [](const Choices &) {};
 	std::function<void(Page)> go = [](Page) {};
@@ -181,6 +183,16 @@ narrow(const std::wstring &text)
 	const int size =
 	    WideCharToMultiByte(CP_UTF8, 0, text.data(), int(text.size()), out.data(), int(out.size()), nullptr, nullptr);
 	out.resize(size_t(std::max(size, 0)));
+	return out;
+}
+
+//! Messages with a path in them end up in screenshots, so without the user's name.
+std::string
+without_names(const std::string &text)
+{
+	char out[4096];
+	snprintf(out, sizeof(out), "%s", text.c_str());
+	u_private_mask(out, sizeof(out));
 	return out;
 }
 
@@ -238,9 +250,14 @@ class Pages
 
 	//! A line of a card: a mark, a name, and what about it.
 	void
-	row(Rect r, Level level, const std::string &name, const std::string &value, float name_width = 220)
+	row(Rect r, Level level, const std::string &name, const std::string &value, float name_width = 220,
+	    const std::string &tip = "")
 	{
-		if (level == Level::Busy)
+		if (!tip.empty()) {
+			const Rect mark{r.x + 10, r.y + r.h / 2 - 12, 24, 24};
+			ui.symbol(icon::kWarning, mark, 17, level_colour(level));
+			ui.tip("tip " + name, r, mark, tip);
+		} else if (level == Level::Busy)
 			ui.spinner(r.x + 22, r.y + r.h / 2, 7, kAccent);
 		else
 			ui.dot(r.x + 22, r.y + r.h / 2, 5, level_colour(level));
@@ -251,7 +268,7 @@ class Pages
 	struct Row
 	{
 		Level level;
-		std::string name, value;
+		std::string name, value, tip = {}; //!< With a tip it gets a warning icon.
 	};
 	void
 	rows(const std::vector<Row> &list, float name_width = 220)
@@ -261,7 +278,7 @@ class Pages
 		for (size_t i = 0; i < list.size(); i++) {
 			if (i > 0)
 				ui.box({x + 18, y, w - 36, 1}, kEdge, 0);
-			row({x, y, w, height}, list[i].level, list[i].name, list[i].value, name_width);
+			row({x, y, w, height}, list[i].level, list[i].name, list[i].value, name_width, list[i].tip);
 			y += height;
 		}
 		y += 20;
@@ -338,9 +355,9 @@ class Pages
 			level = Level::Neutral;
 			return "Not connected";
 		}
-		if (!f.usb3) {
-			level = f.half_seconds < kUsb3StartSeconds ? Level::Busy : Level::Attention;
-			return level == Level::Busy ? "Starting" : "USB 3 half missing";
+		if (!f.whole()) {
+			level = f.part_missing() ? Level::Attention : Level::Busy;
+			return level == Level::Busy ? "Starting" : f.usb3 ? "A part is missing" : "USB 3 half missing";
 		}
 		level = f.power_known && f.power_saving ? Level::Attention : Level::Good;
 		return level == Level::Good ? "All good" : "Power saving on";
@@ -390,6 +407,8 @@ class Pages
 			ui.dot(x + 38, y + 43, 14, c);
 			ui.symbol(s.level == Level::Good ? icon::kCheck : s.level == Level::Attention ? icon::kWarning : icon::kInfo,
 			          {x + 24, y + 29, 28, 28}, 14, kDark);
+			if (s.replug)
+				ui.tip("tip hero", hero, {x + 24, y + 29, 28, 62}, kReplugTip); // Below the words.
 		}
 		ui.text(s.title, {x + 66, y + 22, w - 90, 42}, 25, kText, true);
 		ui.wrapped(s.detail, x + 66, y + 66, std::min(w - 90, 560.f), 14, kSoft);
@@ -400,15 +419,15 @@ class Pages
 		const float half = (w - 16) / 2, height = 116;
 		Level usb_level;
 		const std::string usb = usb_state(usb_level);
-		const bool there = f.headset && f.main_part;
 		tile({x, y, half, height}, icon::kHeadset,
-		     !f.headset          ? Level::Neutral
-		     : !there || !f.usb3 ? usb_level
-		                         : Level::Good,
-		     "Headset", !f.headset ? "Not connected" : f.tracking_fresh ? "Tracking" : there && f.usb3 ? "Connected" : usb,
+		     !f.headset   ? Level::Neutral
+		     : !f.whole() ? usb_level
+		                  : Level::Good,
+		     "Headset", !f.headset ? "Not connected" : f.tracking_fresh ? "Tracking" : f.whole() ? "Connected" : usb,
 		     !f.headset         ? "Windows does not see the Rift S."
 		     : f.tracking_fresh ? (f.room == "found" ? "Your room is recognized." : "Your room is not recognized yet.")
-		     : f.usb3           ? "Rift S, with its USB 2 and USB 3 half."
+		     : f.whole()        ? "Rift S, with its USB 2 and USB 3 half."
+		     : f.usb3           ? "Not every part of the Rift S is there."
 		                        : "Rift S, with its USB 2 half only.",
 		     Page::Usb);
 		tile({x + half + 16, y, half, height}, icon::kUsb, usb_level, "USB", usb,
@@ -446,7 +465,7 @@ class Pages
 	{
 		const Facts &f = v.state.facts;
 		const auto &u = v.state.usb;
-		const bool starting = f.headset && !f.usb3 && f.half_seconds < kUsb3StartSeconds;
+		const bool starting = f.headset && !f.whole() && !f.part_missing();
 		auto part = [&](bool there, const char *yes, const char *no) {
 			return std::pair{there ? Level::Good : !f.headset ? Level::Neutral : starting ? Level::Busy : Level::Attention,
 			                 std::string(there ? yes : !f.headset ? "Not connected" : starting ? "Starting" : no)};
@@ -454,9 +473,10 @@ class Pages
 		heading("Parts of the headset");
 		const auto main = part(f.main_part, "Connected", "Missing"), hub2 = part(f.usb2_hub, "Connected", "Missing"),
 		           hub3 = part(f.usb3, "Connected", "Missing, so the cameras cannot work");
-		std::vector<Row> list{{main.first, "Headset", main.second},
-		                      {hub2.first, "USB 2 half", hub2.second},
-		                      {hub3.first, "USB 3 half", hub3.second},
+		auto tip = [&](bool there) { return std::string(!there && f.part_missing() ? kReplugTip : ""); };
+		std::vector<Row> list{{main.first, "Headset", main.second, tip(f.main_part)},
+		                      {hub2.first, "USB 2 half", hub2.second, tip(f.usb2_hub)},
+		                      {hub3.first, "USB 3 half", hub3.second, tip(f.usb3)},
 		                      {f.cameras ? Level::Good : Level::Neutral, "Cameras",
 		                       f.cameras ? "On" : "Off, the driver switches them on when SteamVR starts"}};
 		if (f.headset)
@@ -645,7 +665,8 @@ class Pages
 		           v.choices.early_start, &Choices::early_start);
 		y += 8;
 		heading("Logs");
-		y += ui.wrapped("The driver writes down what it does. Nothing is sent anywhere.", x, y, w, 14, kSoft) + 14;
+		y += ui.wrapped("The driver writes down what it does. Nothing is sent anywhere. If you share logs, send only the files that "
+		                "end in .log. Others in that folder can have pictures of your room or numbers of your devices in them.", x, y, w, 14, kSoft) + 14;
 		ui.button("logs", "Open the folder with the logs", x, y, false, true, [this] { act.open_logs(); });
 		y += 56;
 	}
@@ -708,6 +729,16 @@ class Pages
 		           "When the app starts and every six hours while it is open, but not while SteamVR runs. A new version is "
 		           "downloaded, and installed when you press the button.",
 		           v.choices.update_checks, &Choices::update_checks);
+
+		y += 8;
+		const char *before = "All versions and the source code:", *link = "github.com/nanocell/OpenRift";
+		const float at = x + ui.width_of(before, 14) + 6;
+		const Rect place{at, y, ui.width_of(link, 14) + 2, 24};
+		ui.text(before, {x, y, at - x + 2, 24}, 14, kSoft);
+		if (ui.zone("project", place, [this] { act.open_project(); }, 4))
+			ui.box({at, y + 21, place.w, 1}, kAccent, 0);
+		ui.text(link, place, 14, kAccent);
+		y += 24 + 20;
 	}
 
 	void
@@ -1014,7 +1045,9 @@ save_pictures(const fs::path &folder)
 	save(L"usb-good.png", Page::Usb, good);
 	save(L"controllers.png", Page::Controllers, good);
 	save(L"advanced.png", Page::Advanced, good);
+	ui.hover = "project";
 	save(L"updates-newest.png", Page::Updates, good);
+	ui.hover.clear();
 
 	View playing = good;
 	playing.state.facts.steamvr_running = playing.state.facts.tracking_fresh = playing.state.facts.cameras = true;
@@ -1037,6 +1070,13 @@ save_pictures(const fs::path &folder)
 	half.state.facts.half_seconds = 100;
 	save(L"home-half.png", Page::Home, half);
 	save(L"usb-half.png", Page::Usb, half);
+	ui.hover = "tip hero";
+	save(L"home-half-tip.png", Page::Home, half);
+	ui.hover = "tip USB 3 half";
+	save(L"usb-half-tip.png", Page::Usb, half);
+	ui.hover.clear();
+	half.state.facts.half_seconds = 5;
+	save(L"usb-starting.png", Page::Usb, half);
 
 	View pairing_now = good;
 	pairing_now.state.facts.left = {-1, 0, false};
@@ -1112,6 +1152,7 @@ class App
 	say(Notice n)
 	{
 		std::lock_guard lock(mutex);
+		n.text = without_names(n.text);
 		notice = std::move(n);
 	}
 
@@ -1311,7 +1352,7 @@ class App
 				}
 			} catch (const std::exception &problem) {
 				next.step = UpdateStep::Failed;
-				next.problem = problem.what();
+				next.problem = without_names(problem.what());
 			}
 			{
 				std::lock_guard lock(mutex);
@@ -1577,7 +1618,8 @@ class App
 		case WM_KEYDOWN: key(w); return 0;
 		case WM_SETCURSOR:
 			if (LOWORD(l) == HTCLIENT) {
-				SetCursor(LoadCursorW(nullptr, ui.hover.empty() ? kArrow : kFinger));
+				const Zone *z = zone_named(ui.hover);
+				SetCursor(LoadCursorW(nullptr, z && !z->tip ? kFinger : kArrow));
 				return TRUE;
 			}
 			break;
@@ -1660,6 +1702,7 @@ public:
 			});
 		};
 		act.refresh = [this] { watcher->look_again(); };
+		act.open_project = [this] { open(L"https://github.com/nanocell/OpenRift"); };
 		act.room_setup = [this] { room_setup(); };
 		act.stop = [this] {
 			stop = true;
@@ -1716,7 +1759,7 @@ public:
 		if (const auto result = in_setup ? std::string() : update::take_result(); !result.empty()) {
 			const size_t line = result.find('\n');
 			notice = {result.rfind("ok", 0) == 0 && result.find('\n', line + 1) == result.npos ? Level::Good : Level::Attention,
-			          line == result.npos ? result : result.substr(line + 1)};
+			          without_names(line == result.npos ? result : result.substr(line + 1))};
 		}
 
 		if (!CreateWindowExW(0, wc.lpszClassName, in_setup ? L"OpenRift Setup" : L"OpenRift", WS_OVERLAPPEDWINDOW, desk.left + (desk.right - desk.left - width) / 2,
@@ -1829,7 +1872,7 @@ wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 				install::clean_up_after_exit();
 		}
 	} catch (const std::exception &problem) {
-		MessageBoxA(nullptr, problem.what(), "OpenRift", MB_ICONERROR);
+		MessageBoxA(nullptr, without_names(problem.what()).c_str(), "OpenRift", MB_ICONERROR);
 	}
 	if (SUCCEEDED(com))
 		CoUninitialize();

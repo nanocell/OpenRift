@@ -19,6 +19,7 @@
 
 #include "openvr.h"
 #include "os/os_file.h"
+#include "util/u_private.h"
 #include "../../drivers/rift_s/rift_s_room_share.h"
 #include "../../state_trackers/steamvr_drv/ovrd_early_start.hpp"
 #include "../../state_trackers/steamvr_drv/ovrd_island_sound.hpp"
@@ -28,6 +29,7 @@
 
 #include <dxgi.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdarg>
@@ -77,8 +79,15 @@ public:
 			const std::lock_guard lock(mutex);
 			now.swap(waiting);
 		}
-		if (!now.empty())
-			fwrite(now.data(), 1, now.size(), stderr);
+		// Logs get posted publicly. Not in add(), which the pictures wait for.
+		for (size_t at = 0; at < now.size();) {
+			const size_t end = std::min(now.find('\n', at), now.size() - 1) + 1;
+			char line[1100];
+			snprintf(line, sizeof(line), "%s", now.substr(at, end - at).c_str());
+			u_private_mask(line, sizeof(line));
+			fputs(line, stderr);
+			at = end;
+		}
 	}
 	void
 	start()

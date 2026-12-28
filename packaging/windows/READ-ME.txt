@@ -23,6 +23,7 @@ START
 THE OPENRIFT APP
 Home says whether everything is ready, and what to do if it is not. USB shows each part of the headset and Windows' power
 saving. The other pages pair controllers, set the room and the theme, and have the settings under Advanced below.
+If a part of the headset is missing for half a minute, Home and the USB page show a warning icon. Point at it for a tip.
 RiftS-Setup.exe does the same in a console window. The app uses it for room setup, so keep it here.
 
 UPDATES
@@ -122,11 +123,14 @@ The logs are in %LOCALAPPDATA%\monado:
   rift-s-island.log, rift-s-island-moving.log   the island, and the dark view with "..." at the start
   rift-s-menu.log                            the menu in the headset, since SteamVR was started
 SteamVR's own log is vrserver.txt in Steam's logs folder.
+If you share logs, send only the files that end in .log. Others in the folder can have pictures of your room or numbers of
+your devices in them, also in their names.
 
 Close SteamVR and run bin\win64\RiftS-Check.exe in a command window to start the headset without SteamVR and see
 what works.
 
-Your saved room is in the same folder. Nothing here is sent anywhere.
+Your saved room is in the same folder, and next to it what the driver learned of the room in other light while you played.
+Nothing here is sent anywhere.
 
 By Van Aarde Krynauw.
 Based on rift-s-linux and Monado (BSL-1.0) and Basalt (BSD-3-Clause). See the licenses folder.

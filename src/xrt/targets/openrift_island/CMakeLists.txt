@@ -12,7 +12,7 @@ target_link_libraries(island-preview PRIVATE openrift_island_scene)
 
 # A client of openvr_api.dll, whose interfaces need the C++ ABI of MSVC.
 add_executable(openrift_island WIN32 openrift_island.cpp)
-target_link_libraries(openrift_island PRIVATE openrift_island_scene xrt-external-openvr xrt-interfaces aux_os)
+target_link_libraries(openrift_island PRIVATE openrift_island_scene xrt-external-openvr xrt-interfaces aux_util aux_os)
 set_target_properties(
 	openrift_island PROPERTIES OUTPUT_NAME OpenRift-Island RUNTIME_OUTPUT_DIRECTORY
 				   "${PROJECT_BINARY_DIR}/steamvr-monado/bin/win64"

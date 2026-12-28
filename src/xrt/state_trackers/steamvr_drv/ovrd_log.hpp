@@ -17,6 +17,7 @@ extern "C" {
 
 #include "xrt/xrt_compiler.h"
 #include "util/u_logging.h"
+#include "util/u_private.h"
 
 #ifdef __cplusplus
 }
@@ -89,6 +90,7 @@ ovrd_log_sink(const char *, int, const char *func, enum u_logging_level level,
 		va_copy(copy, args);
 		vsnprintf(text, sizeof(text), format, copy);
 		va_end(copy);
+		u_private_mask(text, sizeof(text));
 		snprintf(source, sizeof(source), "%s %s",
 		         level == U_LOGGING_ERROR ? "ERROR" : level == U_LOGGING_WARN ? "WARN" : level == U_LOGGING_INFO ? "INFO" : "DEBUG",
 		         func ? func : "monado");
@@ -106,6 +108,7 @@ ovrd_log_sink(const char *, int, const char *func, enum u_logging_level level,
 	                                              : "TRACE";
 	char message[1024], line[1152];
 	vsnprintf(message, sizeof(message), format, args);
+	u_private_mask(message, sizeof(message));
 	snprintf(line, sizeof(line), "%s [%s] %s", name, func ? func : "monado", message);
 	s_pLogFile->Log(line);
 }
@@ -133,6 +136,7 @@ ovrd_log(const char *fmt, ...)
 
 	char buf[1024];
 	vsnprintf(buf, sizeof(buf), fmt, args); // vsprintf_s would end the whole process on a long line.
+	u_private_mask(buf, sizeof(buf));
 #ifdef _WIN32
 	ovrd_log_file_write("STEAMVR", buf);
 #endif

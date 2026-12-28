@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <istream>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -123,6 +124,23 @@ news_since(std::istream &in, const std::optional<Version> &installed)
 	return out;
 }
 
+//! What a release on GitHub brings. The text before its first version is for the download page, so it is left out.
+inline std::vector<std::string>
+release_news(const std::string &body, const std::optional<Version> &installed)
+{
+	std::istringstream text(body);
+	auto out = news_since(text, installed);
+	if (!out.empty())
+		return out;
+	std::istringstream plain(body); // Not in the form of WHATS-NEW.txt.
+	for (std::string line; std::getline(plain, line);) {
+		const size_t start = line.find_first_not_of(" \r"), end = line.find_last_not_of(" \r");
+		if (start != line.npos)
+			out.push_back(line.substr(start, end - start + 1));
+	}
+	return out;
+}
+
 enum class Level
 {
 	Good,
@@ -155,7 +173,16 @@ struct Facts
 	bool oculus_installed = false, oculus_running = false;
 
 	bool headset = false, main_part = false, usb2_hub = false, usb3 = false, cameras = false, failed_link = false;
-	double half_seconds = 0; //!< How long the headset has been there without its USB 3 half.
+	double half_seconds = 0; //!< How long the headset has been there with a part missing.
+
+	//! The cameras do not count, because the driver switches them on.
+	bool
+	whole() const
+	{
+		return headset && main_part && usb2_hub && usb3;
+	}
+	bool
+	part_missing() const;
 
 	bool power_known = false, power_saving = false, other_plans_save = false;
 
@@ -170,10 +197,21 @@ struct Summary
 	Level level = Level::Neutral;
 	std::string title, detail;
 	Fix fix = Fix::None;
+	bool replug = false; //!< kReplugTip may help.
 };
 
 //! After the PC slept, the USB 3 half was seen to come back some 20 seconds later than the rest.
 inline constexpr double kUsb3StartSeconds = 30;
+
+//! Not during a normal start or a short reconnect.
+inline bool
+Facts::part_missing() const
+{
+	return headset && !whole() && half_seconds >= kUsb3StartSeconds;
+}
+
+//! What has brought a missing part back in practice.
+inline constexpr char kReplugTip[] = "Try to unplug the USB and plug it back in.";
 
 //! The one thing that matters most right now.
 inline Summary
@@ -199,13 +237,19 @@ summarize(const Facts &f)
 		        "SteamVR Add-Ons."};
 	if (!f.headset)
 		return {Level::Attention, "The headset is not connected", "Windows does not see any part of the Rift S."};
-	if (!f.usb3 && f.half_seconds < kUsb3StartSeconds)
-		return {Level::Busy, "The headset is starting", "Its USB 3 half is not ready yet. That can take 20 seconds."};
+	if (!f.whole() && !f.part_missing())
+		return {Level::Busy, "The headset is starting",
+		        f.usb3 ? "Not every part of it is ready yet."
+		               : "Its USB 3 half is not ready yet. That can take 20 seconds."};
 	if (!f.usb3)
 		return {Level::Attention, "Only half of the headset is there",
 		        f.failed_link ? "The USB 3 half with the cameras is missing, and Windows reports a USB 3 connection that "
 		                        "did not come about."
-		                      : "The USB 3 half with the cameras is missing, so tracking cannot work."};
+		                      : "The USB 3 half with the cameras is missing, so tracking cannot work.",
+		        Fix::None, true};
+	if (!f.whole())
+		return {Level::Attention, "A part of the headset is missing", "The USB page shows which one.",
+		        Fix::None, true};
 	if (f.steamvr_running)
 		return f.tracking_fresh ? Summary{Level::Good, "Up and running",
 		                                  f.room == "found"     ? "Head tracking works and your room is recognized."

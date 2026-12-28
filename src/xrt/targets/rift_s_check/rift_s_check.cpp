@@ -16,6 +16,7 @@
 #include "xrt/xrt_system.h"
 
 #include "util/u_logging.h"
+#include "util/u_private.h"
 
 #include <atomic>
 #include <cstdarg>
@@ -36,8 +37,11 @@ int64_t start_ns = 0;
 void
 print_line(const char *level, const std::string &text)
 {
+	char line[4096];
+	snprintf(line, sizeof(line), "%s", text.c_str());
+	u_private_mask(line, sizeof(line)); // People post this publicly.
 	std::lock_guard<std::mutex> lock(print_mutex);
-	printf("%8.3f %-5s %s\n", double(os_monotonic_get_ns() - start_ns) / 1e9, level, text.c_str());
+	printf("%8.3f %-5s %s\n", double(os_monotonic_get_ns() - start_ns) / 1e9, level, line);
 	fflush(stdout);
 }
 

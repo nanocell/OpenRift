@@ -36,6 +36,7 @@ struct value
 static struct value values[U_TUNE_COUNT] = {
     [U_TUNE_IGNORE_MISFITS] = {"ignore_misfits", 1, 0, 1, 1, true, "Ignore points that don't fit"},
     [U_TUNE_IGNORE_SCREENS] = {"ignore_screens", 1, 0, 1, 1, false, "Ignore moving screens"},
+    [U_TUNE_LEARN_ROOM] = {"learn_room", 1, 0, 1, 1, false, "Learn the room in other light"},
     [U_TUNE_GYRO_LEARNED] = {"gyro_learned", 0, 0, 1, 1, false, "Corrected gyroscope"},
     [U_TUNE_DISPLAY_OFF] = {"display_off", 1, 0, 1, 1, false, "Display off when taken off"},
     [U_TUNE_EXACT_LENS] = {"exact_lens", 1, 0, 1, 1, true, "Exact camera lenses"},

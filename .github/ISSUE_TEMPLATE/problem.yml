@@ -1,0 +1,31 @@
+name: Something does not work
+description: Tell what happened, and on what PC.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Everyone can read this page.** Logs of OpenRift 0.52.0 and older contain the serial number of your headset, the IDs of your controllers and your Windows user name. Before you post a log, update to 0.53.0 or newer and start SteamVR twice with it, because the second start overwrites the last old log. Share only files that end in .log, never the whole folder: it also holds recordings from the cameras, which show you and your room, and files with controller IDs in their names. Look through a log before you post it.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what you saw.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: OpenRift version
+      description: At the bottom left in the app.
+      placeholder: 0.53.0
+    validations:
+      required: true
+  - type: input
+    id: pc
+    attributes:
+      label: Windows version, graphics card and processor
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: "Only from 0.53.0 or newer: rift-s-driver.log in %LOCALAPPDATA%\\monado. Drag the file here."

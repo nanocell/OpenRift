@@ -294,6 +294,11 @@ target_link_libraries(tests_pose_blend PRIVATE xrt-external-catch2 aux_tracking 
 add_test(NAME tests_pose_blend COMMAND tests_pose_blend)
 set_target_properties(tests_pose_blend PROPERTIES FOLDER monado_tests)
 
+add_executable(tests_private tests_private.cpp)
+target_link_libraries(tests_private PRIVATE xrt-external-catch2 aux_util)
+add_test(NAME tests_private COMMAND tests_private)
+set_target_properties(tests_private PROPERTIES FOLDER monado_tests)
+
 add_executable(tests_tune tests_tune.cpp)
 target_include_directories(tests_tune PRIVATE ../src/xrt/targets/rift_s_menu)
 target_link_libraries(tests_tune PRIVATE xrt-external-catch2 aux_util aux_os)

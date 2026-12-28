@@ -2505,3 +2505,75 @@ TEST_CASE("A cold find is confirmed near its place, as reliably as by another se
 		CHECK(nearby.published_wrong <= cold.published_wrong + trials / 50);
 	}
 }
+
+TEST_CASE("A controller close to the cameras is found although ring and cameras are not exactly where they should be")
+{
+	std::mt19937 rng(77);
+	Uniform<float> unit{-1, 1}, positive{0, 1};
+	Normal<float> normal{0, 1};
+	const auto random_vec = [&](float scale) {
+		const float x = normal(rng), y = normal(rng), z = normal(rng);
+		return xrt_vec3{scale * x, scale * y, scale * z};
+	};
+	auto model_leds = rift_s_ring_leds;
+	t_constellation_led_model model{};
+	model.id = 3;
+	model.leds = model_leds.data();
+	model.num_leds = model_leds.size();
+	constellation_constrained_config config;
+	constellation_constrained_default_config(&config);
+	config.time_budget_us = 200000;
+	unsigned enough_lights = 0, found = 0, wrong = 0, found_without = 0;
+	for (int trial = 0; trial < 300; trial++) {
+		Rig rig(3);
+		const auto nominal = rig.views;
+		auto leds = rift_s_ring_leds;
+		for (auto &l : leds)
+			l.pos = m_vec3_add(l.pos, random_vec(4e-4f));
+		for (unsigned k = 1; k < 3; k++) {
+			auto &v = rig.views[k];
+			v.P_world_cam.orientation = multiply(rotation(0.003f, random_vec(1)), v.P_world_cam.orientation);
+			v.P_world_cam.position = m_vec3_add(v.P_world_cam.position, random_vec(6e-4f));
+			math_pose_invert(&v.P_world_cam, &v.P_cam_world);
+		}
+		xrt_pose truth;
+		truth.orientation = rotation(3.14159f * positive(rng), random_vec(1));
+		const float depth = 0.1f + 0.1f * positive(rng), px = unit(rng), py = unit(rng);
+		truth.position = {px * 0.8f * depth, py * 0.6f * depth, depth};
+		const float hidden = 0.4f * positive(rng);
+		unsigned lights = 0;
+		for (unsigned k = 0; k < 3; k++)
+			for (const auto &led : leds) {
+				float x, y;
+				if (!rig.project(k, truth, led, x, y, std::cos(70 * M_PI / 180)) || positive(rng) < hidden)
+					continue;
+				// The middle of a large light is less certain.
+				const float noise = 0.25f + 0.04f / depth, dx = normal(rng), dy = normal(rng);
+				rig.add_blob(k, x + noise * dx, y + noise * dy);
+				lights++;
+			}
+		if (lights < 5)
+			continue;
+		enough_lights++;
+		for (unsigned k = 0; k < 3; k++) {
+			rig.views[k].P_world_cam = nominal[k].P_world_cam;
+			rig.views[k].P_cam_world = nominal[k].P_cam_world;
+		}
+		xrt_pose prior = world_tilt_prior(truth.orientation, 0.05 * unit(rng), 0.02, rng);
+		prior.position = m_vec3_add(truth.position, random_vec(0.02f));
+		constellation_constrained_result r;
+		if (constellation_constrained_search(&model, rig.views.data(), 3, &prior, true, true, &config, &r)) {
+			found++;
+			wrong += distance(r.P_world_model.position, truth.position) > 0.01;
+		}
+		constellation_constrained_config exact = config;
+		exact.model_noise_std_m = 0;
+		found_without +=
+		    constellation_constrained_search(&model, rig.views.data(), 3, &prior, true, true, &exact, &r);
+	}
+	printf("close: enough_lights=%u found=%u wrong=%u, %u without allowing for the errors\n", enough_lights, found,
+	       wrong, found_without);
+	CHECK(found > enough_lights * 9 / 10);
+	CHECK(found > found_without + enough_lights / 10);
+	CHECK(wrong <= enough_lights / 100);
+}

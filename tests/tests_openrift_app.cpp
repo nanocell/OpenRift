@@ -101,6 +101,14 @@ TEST_CASE("Only news of newer versions is shown")
 	CHECK(news_since(c, {}).size() == 7);
 }
 
+TEST_CASE("The news of a release leaves out what is for the download page")
+{
+	const std::string body = "Early version.\r\n\r\n0.52.0\r\n- One thing\r\n  that goes on.\r\n- Another\r\n";
+	CHECK(release_news(body, v("0.51.0")) == std::vector<std::string>{"0.52.0", "- One thing that goes on.", "- Another"});
+	CHECK(release_news("Just text.\r\n\r\n  More.", v("0.51.0")) == std::vector<std::string>{"Just text.", "More."});
+	CHECK(release_news("", {}).empty());
+}
+
 TEST_CASE("The most important thing is said first")
 {
 	CHECK(summarize({}).level == Level::Busy);
@@ -119,6 +127,25 @@ TEST_CASE("The most important thing is said first")
 		f.half_seconds = 31;
 		CHECK(summarize(f).level == Level::Attention);
 		CHECK(summarize(f).fix == Fix::None);
+	}
+	SECTION("a part that stays missing gets the tip, a short reconnect does not")
+	{
+		CHECK_FALSE(f.part_missing());
+		for (bool Facts::*part : {&Facts::main_part, &Facts::usb2_hub, &Facts::usb3}) {
+			Facts g = f;
+			g.*part = false;
+			g.half_seconds = 10;
+			CHECK_FALSE(g.part_missing());
+			CHECK_FALSE(summarize(g).replug);
+			CHECK(summarize(g).level == Level::Busy);
+			g.half_seconds = 31;
+			CHECK(g.part_missing());
+			CHECK(summarize(g).replug);
+			CHECK(summarize(g).level == Level::Attention);
+		}
+		f.headset = f.main_part = f.usb2_hub = f.usb3 = false;
+		f.half_seconds = 100;
+		CHECK_FALSE(summarize(f).replug); // Perhaps it is just not in use.
 	}
 	SECTION("the driver has to be in use")
 	{

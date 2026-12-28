@@ -83,6 +83,7 @@ struct Zone
 	std::string name;
 	std::function<void()> press;
 	std::function<void(float)> drag; //!< For sliders: 0 at the left end, 1 at the right.
+	bool tip = false;                //!< Only shows a tooltip.
 };
 
 class Ui
@@ -95,6 +96,8 @@ class Ui
 	std::map<float, ComPtr<IDWriteTextFormat>> symbol_formats;
 	ComPtr<ID2D1SolidColorBrush> brush;
 	ID2D1RenderTarget *target = nullptr;
+	std::string tip_words; //!< The tooltip to draw on top of everything, if any.
+	Rect tip_at{};
 
 	ComPtr<IDWriteTextLayout>
 	layout(const std::string &text, float size, bool strong, float width, float height, bool wrap);
@@ -141,6 +144,9 @@ public:
 	//! Notes something that can be pressed. Returns whether the pointer is on it.
 	bool
 	zone(const std::string &name, Rect r, std::function<void()> press, float radius = 10);
+	//! Shows @p words next to @p at while the pointer or the keyboard is on @p r.
+	void
+	tip(const std::string &name, Rect r, Rect at, const std::string &words);
 	//! Buttons are as wide as their words. Returns the width.
 	float
 	button(const std::string &name, const std::string &words, float x, float y, bool strong, bool enabled,

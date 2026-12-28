@@ -157,6 +157,11 @@ struct Candidate
 	      model_gravity(p.q.conjugate() * V3::UnitY())
 	{}
 };
+//! How often a refinement step that makes the fit worse is halved.
+constexpr unsigned MAX_STEP_HALVINGS = 6;
+//! Poses this close are the same place, whichever lights they give to which LEDs.
+constexpr double SAME_PLACE_M = 0.005, SAME_PLACE_RAD = 0.035;
+
 struct Context
 {
 	t_constellation_led_model *model;
@@ -498,17 +503,25 @@ refine_with(Context &ctx, Candidate &c, bool yaw)
 		if (!change.allFinite() || change.head<3>().norm() > 0.1 || std::abs(change(3)) > 0.4 ||
 		    change.tail<2>().norm() > 0.4)
 			break;
-		Candidate updated = c;
-		updated.p.t += change.head<3>();
-		updated.p.q =
-		    (Q(Eigen::AngleAxisd(change(4), V3::UnitX())) * Q(Eigen::AngleAxisd(change(5), V3::UnitZ())) *
-		     Q(Eigen::AngleAxisd(change(3), V3::UnitY())) * c.p.q)
-		        .normalized();
-		bound_tilt(ctx, updated);
-		if (!score(ctx, updated) || updated.matches.size() < c.matches.size() || updated.cost > c.cost + 1e-9)
-			break;
-		c = std::move(updated);
-		if (change.norm() < 1e-7)
+		/* Up close a full step can overshoot, because the lights are far apart in angle: it then loses one or
+		 * raises the cost. A shorter one in the same direction does not. Stopping instead leaves a pose in the
+		 * right place that is too rough for the fit test. */
+		bool improved = false;
+		for (unsigned attempt = 0; attempt < MAX_STEP_HALVINGS && !improved; attempt++, change *= 0.5) {
+			Candidate updated = c;
+			updated.p.t += change.head<3>();
+			updated.p.q = (Q(Eigen::AngleAxisd(change(4), V3::UnitX())) *
+			               Q(Eigen::AngleAxisd(change(5), V3::UnitZ())) *
+			               Q(Eigen::AngleAxisd(change(3), V3::UnitY())) * c.p.q)
+			                  .normalized();
+			bound_tilt(ctx, updated);
+			if (!score(ctx, updated) || updated.matches.size() < c.matches.size() ||
+			    updated.cost > c.cost + 1e-9)
+				continue;
+			c = std::move(updated);
+			improved = true;
+		}
+		if (!improved || change.norm() < 1e-7)
 			break;
 	}
 	M6 info;
@@ -585,6 +598,13 @@ same_solution(const Context &ctx, const Candidate &a, const Candidate &b)
 {
 	return same_assignments(a, b) && (a.p.t - b.p.t).norm() <= ctx.cfg.maximum_position_std_m &&
 	       a.p.q.angularDistance(b.p.q) <= ctx.cfg.maximum_yaw_std_rad;
+}
+/* Two lights next to each other in one picture can swap their LEDs without moving the pose. Who is who does not
+ * matter then. */
+bool
+same_place(const Candidate &a, const Candidate &b)
+{
+	return (a.p.t - b.p.t).norm() <= SAME_PLACE_M && a.p.q.angularDistance(b.p.q) <= SAME_PLACE_RAD;
 }
 void
 retain(std::vector<Candidate> &candidates, Candidate c)
@@ -689,8 +709,12 @@ fit_test(Context &ctx, const Candidate &c, double &chi_square, double &limit)
 		const auto &v = ctx.views[m.view];
 		V3 x = v.cam_world.q * (c.p.q * vec(ctx.model->leds[m.led].pos) + c.p.t) + v.cam_world.t;
 		double depth = std::max(x.dot(v.rays[m.ray].u), 1e-6);
-		double angle = std::sqrt(m.squared) / depth / ctx.cfg.bearing_noise_std_rad;
-		chi_square += angle * angle;
+		/* The lights are not exactly where the model and the cameras' places say. Up close that is a large angle, and
+		 * refuses the right place. Only where place and heading are known: elsewhere it would also let the ring of
+		 * the other hand fit. */
+		const double model_noise = ctx.heading_gated ? ctx.cfg.model_noise_std_m / depth : 0;
+		const double noise2 = std::pow(ctx.cfg.bearing_noise_std_rad, 2) + model_noise * model_noise;
+		chi_square += m.squared / (depth * depth) / noise2;
 	}
 	// The tilt prior's pseudo-observations pay for the two tilt parameters.
 	if (tilt_free(ctx, c))
@@ -818,7 +842,7 @@ finish(Context &ctx, std::vector<Candidate> &candidates)
 	}
 	for (unsigned i = 1; i < fitted.size(); i++) {
 		const auto &other = fitted[i];
-		if (same_solution(ctx, best, other))
+		if (same_solution(ctx, best, other) || (same_place(best, other) && settled(ctx, best)))
 			continue;
 		/* A competitor must explain all the same observations. Extra observations are evidence, not missing-LED
 		 * penalties. */
@@ -1022,6 +1046,7 @@ constellation_constrained_default_config(constellation_constrained_config *c)
 	c->maximum_missing_leds = 2;
 	c->maximum_missing_fraction = 0.25;
 	c->bearing_noise_std_rad = 0.0026;
+	c->model_noise_std_m = 0.0005;
 	c->cold_fit_quantile_z = 3.09;
 	c->strong_fit_inliers = 8;
 	c->strong_fit_distinct_leds = 5;

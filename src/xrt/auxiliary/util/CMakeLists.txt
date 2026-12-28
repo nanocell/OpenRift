@@ -27,6 +27,8 @@ add_library(
 	u_cobs.h
 	u_debug.c
 	u_debug.h
+	u_private.c
+	u_private.h
 	u_tune.c
 	u_tune.h
 	u_deque.cpp

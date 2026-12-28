@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <cstring>
 #include <string>
+#include <tuple>
 #include <vector>
 #include <memory>
 #include <fcntl.h>
@@ -26,6 +27,16 @@
 
 namespace {
 constexpr uint32_t MAX_KEYFRAMES = 64, MAX_POINTS = 1000, MIN_POINTS = 40;
+// Views learned while playing. They only stand next to those of the room setup, which alone say where they belong.
+constexpr uint32_t MAX_LEARNED = 24, MAX_LEARNED_PER_PLACE = 2;
+// With this many landmarks in sight, a view is known well enough.
+constexpr uint32_t WELL_KNOWN_INLIERS = 80;
+// What the room setup's own landmarks have to say before a view is learned there.
+constexpr uint32_t LEARN_MIN_INLIERS = 20;
+constexpr double LEARN_MAX_OFF_M = 0.03, LEARN_MAX_OFF_RAD = 1.5 * M_PI / 180;
+// Closer than this are mostly hands and what they hold.
+constexpr double LEARN_MIN_DEPTH_M = 0.8;
+constexpr int64_t LEARN_SAME_PLACE_NS = 600000000000LL;
 constexpr double MAX_ERROR_PX = 2.5;
 struct Transform
 {
@@ -593,6 +604,24 @@ struct Features
 	std::vector<cv::KeyPoint> keys;
 	cv::Mat descriptors;
 };
+//! Landmarks of some keyframes, and what finds them by their looks.
+struct Index
+{
+	bool dirty = true;
+	std::vector<cv::Vec3d> world;
+	cv::Mat descriptors[2];
+	std::unique_ptr<RiftSWorldMatcher> matcher[2];
+	// Bounded exact memo of knnMatch 4-neighbor lists per bank, only valid for the present landmarks.
+	rift_s_knn_memo::ExactKnnMemo knn_cache[2];
+
+	void
+	invalidate()
+	{
+		dirty = true;
+		knn_cache[0].clear();
+		knn_cache[1].clear();
+	}
+};
 struct StereoWarp
 {
 	cv::Mat x, y;
@@ -940,13 +969,18 @@ struct rift_s_world_anchor
 	bool boundary_bound = false;
 	bool storage_rejected = false;
 	std::vector<Keyframe> frames;
-	bool index_dirty = true;
-	std::vector<cv::Vec3d> indexed_world;
-	cv::Mat indexed_descriptors[2];
-	std::unique_ptr<RiftSWorldMatcher> index[2];
-	// Bounded exact memo of knnMatch 4-neighbor lists per bank. Cleared on every index
-	// rebuild and whenever the map is replaced/cleared/reloaded (see index_dirty sites).
-	rift_s_knn_memo::ExactKnnMemo knn_cache[2];
+	Index index;
+	// In a file of its own that belongs to exactly one map, by the checksum. The map itself is never changed by it.
+	std::vector<Keyframe> learned;
+	Index learned_index;
+	uint64_t map_checksum = 0;
+	// Whole-map looks take turns. Whichever landmarks found the room last fit the light, so they get two of three.
+	unsigned whole_looks = 0;
+	enum class Fits { UNKNOWN, SAVED, LEARNED } fits = Fits::UNKNOWN;
+	// Of the last picture set, which is also the one a view is learned from.
+	Features features[RIFT_S_WORLD_MAX_CAMERAS];
+	int64_t features_ns = 0;
+	const uint8_t *features_of = nullptr; // Only compared, never read.
 	StereoWarp warps[RIFT_S_WORLD_MAX_CAMERAS][RIFT_S_WORLD_MAX_CAMERAS];
 	cv::Mat camera_rays[RIFT_S_WORLD_MAX_CAMERAS];
 	// Trusted capture reference for temporal depth in room directions without rig overlap.
@@ -1211,44 +1245,12 @@ get_pose(Bytes &b)
 	return p;
 }
 bool
-load(rift_s_world_anchor &a)
+get_frames(Bytes &b, const rift_s_world_anchor_config &config, uint32_t version, uint32_t most, std::vector<Keyframe> &out)
 {
-	FILE *file = std::fopen(a.path.c_str(), "rb");
-	if (!file) {
-		U_LOG_I("World map absent errno=%d", errno);
-		return false;
-	}
-	struct stat st{};
-	if (fstat(fileno(file), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 28 || st.st_size > 8 * 1024 * 1024) {
-		std::fclose(file);
-		return false;
-	}
-	Bytes b;
-	b.data.resize(size_t(st.st_size));
-	bool ok = std::fread(b.data.data(), 1, b.data.size(), file) == b.data.size();
-	std::fclose(file);
-	if (!ok)
-		return false;
-	uint32_t magic = b.get32(), version = b.get32();
-	if (magic != 0x41575352 || (version != 2 && version != 3 && version != 4)) {
-		U_LOG_I("World map rejected: format/version");
-		return false;
-	}
-	if (b.get64() != calibration_hash(a.config, version == 2 ? 2 : 0)) {
-		U_LOG_I("World map rejected: calibration mismatch");
-		return false;
-	}
-	uint64_t current_boundary = 0, legacy_boundary = 0;
-	uint64_t saved_boundary = b.get64();
-	if (!boundary_hash(a.config, current_boundary, &legacy_boundary) ||
-	    saved_boundary != (version < 4 ? legacy_boundary : current_boundary)) {
-		U_LOG_I("World map rejected: committed boundary mismatch");
-		return false;
-	}
 	uint32_t frames = b.get32();
-	if (!frames || frames > MAX_KEYFRAMES)
+	if (!frames || frames > most)
 		return false;
-	std::vector<Keyframe> loaded;
+	out.clear();
 	for (uint32_t i = 0; i < frames; ++i) {
 		xrt_pose p = get_pose(b);
 		if (!b.ok || !finite_pose(p))
@@ -1271,14 +1273,110 @@ load(rift_s_world_anchor &a)
 				uint32_t pair = b.get32();
 				point.cameras[0] = pair & 0xff;
 				point.cameras[1] = (pair >> 8) & 0xff;
-				if (point.cameras[0] >= camera_count(a.config) ||
-				    point.cameras[1] >= camera_count(a.config))
+				if (point.cameras[0] >= camera_count(config) ||
+				    point.cameras[1] >= camera_count(config))
 					return false;
 			}
 			k.points.push_back(point);
 		}
-		loaded.push_back(std::move(k));
+		out.push_back(std::move(k));
 	}
+	return true;
+}
+void
+put_frames(Bytes &b, const std::vector<Keyframe> &frames)
+{
+	b.put32(uint32_t(frames.size()));
+	for (const auto &k : frames) {
+		put_pose(b, k.world_from_imu);
+		b.put32(uint32_t(k.points.size()));
+		for (const auto &p : k.points) {
+			for (double v : p.world.val)
+				b.putfloat(float(v));
+			for (const auto &d : p.descriptors)
+				b.data.insert(b.data.end(), d.begin(), d.end());
+			b.put32(p.cameras[0] | (uint32_t(p.cameras[1]) << 8));
+		}
+	}
+}
+//! The whole file, and false if it isn't a plain one of a likely size.
+bool
+read_file(const std::string &path, Bytes &b)
+{
+	FILE *file = std::fopen(path.c_str(), "rb");
+	if (!file)
+		return false;
+	struct stat st{};
+	if (fstat(fileno(file), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 28 || st.st_size > 8 * 1024 * 1024) {
+		std::fclose(file);
+		return false;
+	}
+	b.data.resize(size_t(st.st_size));
+	bool ok = std::fread(b.data.data(), 1, b.data.size(), file) == b.data.size();
+	std::fclose(file);
+	return ok;
+}
+constexpr uint32_t LEARNED_MAGIC = 0x4c575352, LEARNED_VERSION = 1;
+std::string
+learned_path(const rift_s_world_anchor &a)
+{
+	return a.path + ".learned";
+}
+/*!
+ * The views learned in the loaded map. Without them everything works as before, so whatever is wrong with the file, the
+ * map stays usable.
+ */
+void
+load_learned(rift_s_world_anchor &a)
+{
+	a.learned.clear();
+	a.learned_index.invalidate();
+	Bytes b;
+	if (!read_file(learned_path(a), b))
+		return;
+	std::vector<Keyframe> loaded;
+	if (b.get32() != LEARNED_MAGIC || b.get32() != LEARNED_VERSION || b.get64() != a.map_checksum) {
+		U_LOG_I("Learned views left out: they belong to another room setup");
+		return;
+	}
+	bool ok = get_frames(b, a.config, 4, MAX_LEARNED, loaded);
+	size_t end = b.offset;
+	if (!ok || b.get64() != hash(b.data.data(), end) || !b.ok || b.offset != b.data.size()) {
+		U_LOG_W("Learned views left out: the file is damaged");
+		return;
+	}
+	a.learned = std::move(loaded);
+	U_LOG_I("Learned views loaded: %u", unsigned(a.learned.size()));
+}
+bool
+load(rift_s_world_anchor &a)
+{
+	if (access(a.path.c_str(), F_OK) != 0) {
+		U_LOG_I("World map absent errno=%d", errno);
+		return false;
+	}
+	Bytes b;
+	if (!read_file(a.path, b))
+		return false;
+	uint32_t magic = b.get32(), version = b.get32();
+	if (magic != 0x41575352 || (version != 2 && version != 3 && version != 4)) {
+		U_LOG_I("World map rejected: format/version");
+		return false;
+	}
+	if (b.get64() != calibration_hash(a.config, version == 2 ? 2 : 0)) {
+		U_LOG_I("World map rejected: calibration mismatch");
+		return false;
+	}
+	uint64_t current_boundary = 0, legacy_boundary = 0;
+	uint64_t saved_boundary = b.get64();
+	if (!boundary_hash(a.config, current_boundary, &legacy_boundary) ||
+	    saved_boundary != (version < 4 ? legacy_boundary : current_boundary)) {
+		U_LOG_I("World map rejected: committed boundary mismatch");
+		return false;
+	}
+	std::vector<Keyframe> loaded;
+	if (!get_frames(b, a.config, version, MAX_KEYFRAMES, loaded))
+		return false;
 	size_t end = b.offset;
 	uint64_t checksum = b.get64();
 	if (!b.ok || b.offset != b.data.size() || checksum != hash(b.data.data(), end))
@@ -1286,10 +1384,10 @@ load(rift_s_world_anchor &a)
 	a.frames = std::move(loaded);
 	a.bound_boundary = current_boundary;
 	a.boundary_bound = true;
-	a.index_dirty = true;
-	a.knn_cache[0].clear();
-	a.knn_cache[1].clear();
+	a.index.invalidate();
+	a.map_checksum = checksum;
 	U_LOG_I("World map loaded keyframes=%zu bytes=%zu", a.frames.size(), b.data.size());
+	load_learned(a);
 	return true;
 }
 } // namespace
@@ -1391,6 +1489,14 @@ rift_s_world_anchor_has_boundary(const rift_s_world_anchor *a)
 	uint64_t binding;
 	return a && a->config.require_boundary && boundary_hash(a->config, binding);
 }
+static void
+forget_learned(rift_s_world_anchor &a)
+{
+	a.learned.clear();
+	a.learned_index.invalidate();
+	a.map_checksum = 0;
+	a.fits = rift_s_world_anchor::Fits::UNKNOWN;
+}
 void
 rift_s_world_anchor_clear(rift_s_world_anchor *a)
 {
@@ -1400,9 +1506,8 @@ rift_s_world_anchor_clear(rift_s_world_anchor *a)
 	a->boundary_bound = false;
 	a->storage_rejected = false;
 	a->reference_valid = false;
-	a->index_dirty = true;
-	a->knn_cache[0].clear();
-	a->knn_cache[1].clear();
+	a->index.invalidate();
+	forget_learned(*a);
 }
 bool
 rift_s_world_anchor_reload(rift_s_world_anchor *a)
@@ -1412,12 +1517,64 @@ rift_s_world_anchor_reload(rift_s_world_anchor *a)
 	a->frames.clear();
 	a->boundary_bound = false;
 	a->reference_valid = false;
-	a->index_dirty = true;
-	a->knn_cache[0].clear();
-	a->knn_cache[1].clear();
+	a->index.invalidate();
+	forget_learned(*a);
 	bool loaded = !a->path.empty() && load(*a);
 	a->storage_rejected = !loaded && !a->path.empty() && access(a->path.c_str(), F_OK) == 0;
 	return loaded;
+}
+//! Replaces the file at once and entirely, or not at all. The last check is made just before that.
+template <typename Check>
+static bool
+write_file(const std::string &path, const Bytes &b, Check still_valid)
+{
+	std::string temporary = path + ".tmp-XXXXXX";
+	std::vector<char> name(temporary.begin(), temporary.end());
+	name.push_back(0);
+	int fd = mkstemp(name.data());
+	if (fd < 0)
+		return false;
+#ifdef XRT_OS_WINDOWS
+	// The file inherits the private ACL of %LOCALAPPDATA%; keep the bytes untranslated.
+	bool ok = _setmode(fd, _O_BINARY) != -1;
+#else
+	bool ok = fchmod(fd, 0600) == 0;
+#endif
+	size_t offset = 0;
+	while (ok && offset < b.data.size()) {
+		ssize_t n = write(fd, b.data.data() + offset, b.data.size() - offset);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			ok = false;
+		else
+			offset += size_t(n);
+	}
+	if (ok && !os_file_sync(fd))
+		ok = false;
+	if (close(fd) != 0)
+		ok = false;
+	if (ok && !still_valid())
+		ok = false;
+	if (ok && !os_file_replace(name.data(), path.c_str()))
+		ok = false;
+	if (!ok)
+		unlink(name.data());
+#ifndef XRT_OS_WINDOWS // The replace above already writes through on Windows.
+	if (ok) {
+		auto slash = path.find_last_of('/');
+		std::string dir = slash == std::string::npos ? "." : path.substr(0, slash);
+		int d = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+		if (d < 0)
+			ok = false;
+		else {
+			if (fsync(d) != 0)
+				ok = false;
+			close(d);
+		}
+	}
+#endif
+	return ok;
 }
 bool
 rift_s_world_anchor_save(rift_s_world_anchor *a)
@@ -1448,107 +1605,72 @@ rift_s_world_anchor_save(rift_s_world_anchor *a)
 	b.put32(4);
 	b.put64(calibration_hash(a->config));
 	b.put64(committed_boundary);
-	b.put32(uint32_t(a->frames.size()));
-	for (const auto &k : a->frames) {
-		put_pose(b, k.world_from_imu);
-		b.put32(uint32_t(k.points.size()));
-		for (const auto &p : k.points) {
-			for (double v : p.world.val)
-				b.putfloat(float(v));
-			for (const auto &d : p.descriptors)
-				b.data.insert(b.data.end(), d.begin(), d.end());
-			b.put32(p.cameras[0] | (uint32_t(p.cameras[1]) << 8));
-		}
-	}
-	b.put64(hash(b.data.data(), b.data.size()));
-	std::string temporary = a->path + ".tmp-XXXXXX";
-	std::vector<char> name(temporary.begin(), temporary.end());
-	name.push_back(0);
-	int fd = mkstemp(name.data());
-	if (fd < 0)
-		return false;
-#ifdef XRT_OS_WINDOWS
-	// The file inherits the private ACL of %LOCALAPPDATA%; keep the bytes untranslated.
-	bool ok = _setmode(fd, _O_BINARY) != -1;
-#else
-	bool ok = fchmod(fd, 0600) == 0;
-#endif
-	size_t offset = 0;
-	while (ok && offset < b.data.size()) {
-		ssize_t n = write(fd, b.data.data() + offset, b.data.size() - offset);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n <= 0)
-			ok = false;
-		else
-			offset += size_t(n);
-	}
-	if (ok && !os_file_sync(fd))
-		ok = false;
-	if (close(fd) != 0)
-		ok = false;
-	uint64_t latest_boundary;
-	if (ok && (!boundary_hash(a->config, latest_boundary) || latest_boundary != committed_boundary))
-		ok = false;
-	if (ok && !os_file_replace(name.data(), a->path.c_str()))
-		ok = false;
-	if (!ok)
-		unlink(name.data());
-#ifndef XRT_OS_WINDOWS // The replace above already writes through on Windows.
-	if (ok) {
-		auto slash = a->path.find_last_of('/');
-		std::string dir = slash == std::string::npos ? "." : a->path.substr(0, slash);
-		int d = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
-		if (d < 0)
-			ok = false;
-		else {
-			if (fsync(d) != 0)
-				ok = false;
-			close(d);
-		}
-	}
-#endif
+	put_frames(b, a->frames);
+	const uint64_t checksum = hash(b.data.data(), b.data.size());
+	b.put64(checksum);
+	bool ok = write_file(a->path, b, [&] {
+		uint64_t latest_boundary;
+		return boundary_hash(a->config, latest_boundary) && latest_boundary == committed_boundary;
+	});
 	if (ok) {
 		a->bound_boundary = committed_boundary;
 		a->boundary_bound = true;
+		if (checksum != a->map_checksum) {
+			// Another room now, in which the learned views have no place.
+			forget_learned(*a);
+			a->map_checksum = checksum;
+		}
 	}
 	return ok;
 }
+bool
+rift_s_world_anchor_save_learned(rift_s_world_anchor *a)
+{
+	if (!a || a->path.empty() || a->storage_rejected || !a->map_checksum || a->learned.empty())
+		return false;
+	Bytes b;
+	b.put32(LEARNED_MAGIC);
+	b.put32(LEARNED_VERSION);
+	b.put64(a->map_checksum);
+	put_frames(b, a->learned);
+	b.put64(hash(b.data.data(), b.data.size()));
+	return write_file(learned_path(*a), b, [] { return true; });
+}
 namespace {
 void
-build_index(rift_s_world_anchor &a)
+build_index(Index &index, const std::vector<Keyframe> &frames)
 {
-	if (!a.index_dirty)
+	if (!index.dirty)
 		return;
-	// The memoized 4-neighbor lists are only valid for the previous index contents.
-	a.knn_cache[0].clear();
-	a.knn_cache[1].clear();
-	a.indexed_world.clear();
-	for (const auto &k : a.frames)
+	index.invalidate();
+	index.world.clear();
+	for (const auto &k : frames)
 		for (const auto &point : k.points)
-			a.indexed_world.push_back(point.world);
+			index.world.push_back(point.world);
 	for (unsigned bank = 0; bank < 2; ++bank) {
-		a.indexed_descriptors[bank].create(int(a.indexed_world.size()), 32, CV_8U);
+		index.descriptors[bank].create(int(index.world.size()), 32, CV_8U);
 		unsigned row = 0;
-		for (const auto &k : a.frames)
+		for (const auto &k : frames)
 			for (const auto &point : k.points)
-				std::memcpy(a.indexed_descriptors[bank].ptr(int(row++)), point.descriptors[bank].data(),
-				            32);
-		a.index[bank] = std::make_unique<RiftSWorldMatcher>(a.indexed_descriptors[bank]);
+				std::memcpy(index.descriptors[bank].ptr(int(row++)), point.descriptors[bank].data(), 32);
+		index.matcher[bank].reset();
 	}
-	a.index_dirty = false;
+	index.dirty = false;
 }
 std::vector<rift_s_world_anchor_observation>
-room_matches(rift_s_world_anchor &a, const Features &f)
+room_matches(Index &index, const Features &f)
 {
 	std::vector<cv::DMatch> candidates;
-	if (f.descriptors.rows < 2 || a.indexed_world.size() < 4)
+	if (f.descriptors.rows < 2 || index.world.size() < 4)
 		return {};
 	for (unsigned bank = 0; bank < 2; ++bank) {
+		// It takes time and memory to build, and quick looks do without.
+		if (!index.matcher[bank])
+			index.matcher[bank] = std::make_unique<RiftSWorldMatcher>(index.descriptors[bank]);
 		std::vector<std::vector<cv::DMatch>> nearest;
 		// Exact memo: identical 32-byte queries hit the bounded per-bank cache; misses
 		// are batched through one knnMatch call preserving row order and tie order.
-		a.knn_cache[bank].knnMatch(*a.index[bank], f.descriptors, nearest, 4);
+		index.knn_cache[bank].knnMatch(*index.matcher[bank], f.descriptors, nearest, 4);
 		for (const auto &list : nearest) {
 			if (list.empty() || list[0].distance >= 64)
 				continue;
@@ -1556,7 +1678,7 @@ room_matches(rift_s_world_anchor &a, const Features &f)
 			float second = 256;
 			// Repeated observations of one physical landmark are not competing identities.
 			for (size_t i = 1; i < list.size(); ++i)
-				if (cv::norm(a.indexed_world[list[i].trainIdx] - a.indexed_world[best.trainIdx]) >
+				if (cv::norm(index.world[list[i].trainIdx] - index.world[best.trainIdx]) >
 				    0.03) {
 					second = list[i].distance;
 					break;
@@ -1567,13 +1689,13 @@ room_matches(rift_s_world_anchor &a, const Features &f)
 	}
 	std::sort(candidates.begin(), candidates.end(),
 	          [](const auto &a, const auto &b) { return a.distance < b.distance; });
-	std::vector<bool> used_feature(f.keys.size()), used_point(a.indexed_world.size());
+	std::vector<bool> used_feature(f.keys.size()), used_point(index.world.size());
 	std::vector<rift_s_world_anchor_observation> out;
 	for (const auto &m : candidates) {
 		if (used_feature[m.queryIdx] || used_point[m.trainIdx])
 			continue;
 		used_feature[m.queryIdx] = used_point[m.trainIdx] = true;
-		const auto &w = a.indexed_world[m.trainIdx];
+		const auto &w = index.world[m.trainIdx];
 		const auto &p = f.keys[m.queryIdx].pt;
 		out.push_back({{float(w[0]), float(w[1]), float(w[2])}, {p.x, p.y}});
 	}
@@ -1602,11 +1724,15 @@ near_matches_supported()
  * takes a small part of the time and finds more. Where the head really is still comes from the matches alone.
  */
 NEAR_MATCHES_TARGET std::vector<rift_s_world_anchor_observation>
-near_matches(const rift_s_world_anchor &a, unsigned camera, const Features &f, const Transform &world_from_imu)
+near_matches(const rift_s_world_anchor_config &config,
+             std::initializer_list<const Index *> indexes,
+             unsigned camera,
+             const Features &f,
+             const Transform &world_from_imu)
 {
 	constexpr int CELL = 48; // Pixels, also how far a feature may be from its place.
 	constexpr unsigned BINS_X = 4, BINS_Y = 3, PER_BIN = 14;
-	const auto &c = a.config.camera[camera];
+	const auto &c = config.camera[camera];
 	const int width = c.roi.extent.w, height = c.roi.extent.h;
 	const int cells_x = width / CELL + 1, cells_y = height / CELL + 1;
 	std::vector<std::vector<int>> cells(size_t(cells_x) * cells_y);
@@ -1615,50 +1741,53 @@ near_matches(const rift_s_world_anchor &a, unsigned camera, const Features &f, c
 		if (p.x >= 0 && p.y >= 0 && p.x < width && p.y < height)
 			cells[size_t(int(p.y) / CELL) * cells_x + int(p.x) / CELL].push_back(i);
 	}
-	const Transform camera_from_world = (world_from_imu * transform(a.config.imu_from_camera[camera])).inverse();
+	const Transform camera_from_world = (world_from_imu * transform(config.imu_from_camera[camera])).inverse();
 	std::vector<cv::DMatch> candidates;
-	for (size_t row = 0; row < a.indexed_world.size(); ++row) {
-		const cv::Vec3d p = camera_from_world.apply(a.indexed_world[row]);
-		const double distance = cv::norm(p);
-		cv::Point2d expected;
-		if (distance < 0.2 || p[2] < 0.1 * distance || !project(c, p, expected) || expected.x < 0 || expected.y < 0 ||
-		    expected.x >= width || expected.y >= height)
-			continue;
-		uint64_t point[2][4];
-		for (unsigned bank = 0; bank < 2; ++bank)
-			std::memcpy(point[bank], a.indexed_descriptors[bank].ptr(int(row)), 32);
-		int best = -1, best_bits = 256, second_bits = 256;
-		const int x = int(expected.x) / CELL, y = int(expected.y) / CELL;
-		for (int v = std::max(0, y - 1); v <= std::min(cells_y - 1, y + 1); ++v)
-			for (int u = std::max(0, x - 1); u <= std::min(cells_x - 1, x + 1); ++u)
-				for (int i : cells[size_t(v) * cells_x + u]) {
-					const auto &at = f.keys[i].pt;
-					const double dx = at.x - expected.x, dy = at.y - expected.y;
-					if (dx * dx + dy * dy > CELL * CELL)
-						continue;
-					uint64_t feature[4];
-					std::memcpy(feature, f.descriptors.ptr(i), 32);
-					int bits[2] = {0, 0};
-					for (unsigned bank = 0; bank < 2; ++bank)
-						for (unsigned word = 0; word < 4; ++word)
-							bits[bank] += __builtin_popcountll(feature[word] ^ point[bank][word]);
-					const int d = std::min(bits[0], bits[1]);
-					// The same corner on another scale is no competitor.
-					const bool same = best >= 0 && std::hypot(at.x - f.keys[best].pt.x, at.y - f.keys[best].pt.y) < 3;
-					if (d < best_bits) {
-						if (!same)
-							second_bits = best_bits;
-						best = i;
-						best_bits = d;
-					} else if (d < second_bits && !same) {
-						second_bits = d;
+	for (size_t which = 0; which < indexes.size(); ++which) {
+		const auto &index = *indexes.begin()[which];
+		for (size_t row = 0; row < index.world.size(); ++row) {
+			const cv::Vec3d p = camera_from_world.apply(index.world[row]);
+			const double distance = cv::norm(p);
+			cv::Point2d expected;
+			if (distance < 0.2 || p[2] < 0.1 * distance || !project(c, p, expected) || expected.x < 0 || expected.y < 0 ||
+			    expected.x >= width || expected.y >= height)
+				continue;
+			uint64_t point[2][4];
+			for (unsigned bank = 0; bank < 2; ++bank)
+				std::memcpy(point[bank], index.descriptors[bank].ptr(int(row)), 32);
+			int best = -1, best_bits = 256, second_bits = 256;
+			const int x = int(expected.x) / CELL, y = int(expected.y) / CELL;
+			for (int v = std::max(0, y - 1); v <= std::min(cells_y - 1, y + 1); ++v)
+				for (int u = std::max(0, x - 1); u <= std::min(cells_x - 1, x + 1); ++u)
+					for (int i : cells[size_t(v) * cells_x + u]) {
+						const auto &at = f.keys[i].pt;
+						const double dx = at.x - expected.x, dy = at.y - expected.y;
+						if (dx * dx + dy * dy > CELL * CELL)
+							continue;
+						uint64_t feature[4];
+						std::memcpy(feature, f.descriptors.ptr(i), 32);
+						int bits[2] = {0, 0};
+						for (unsigned bank = 0; bank < 2; ++bank)
+							for (unsigned word = 0; word < 4; ++word)
+								bits[bank] += __builtin_popcountll(feature[word] ^ point[bank][word]);
+						const int d = std::min(bits[0], bits[1]);
+						// The same corner on another scale is no competitor.
+						const bool same = best >= 0 && std::hypot(at.x - f.keys[best].pt.x, at.y - f.keys[best].pt.y) < 3;
+						if (d < best_bits) {
+							if (!same)
+								second_bits = best_bits;
+							best = i;
+							best_bits = d;
+						} else if (d < second_bits && !same) {
+							second_bits = d;
+						}
 					}
-				}
-		if (best >= 0 && best_bits < 64 && best_bits < 0.75f * second_bits)
-			candidates.emplace_back(best, int(row), float(best_bits));
+			if (best >= 0 && best_bits < 64 && best_bits < 0.75f * second_bits)
+				candidates.emplace_back(best, int(row), int(which), float(best_bits));
+		}
 	}
 	std::sort(candidates.begin(), candidates.end(), [](const auto &l, const auto &r) {
-		return l.distance != r.distance ? l.distance < r.distance : l.trainIdx < r.trainIdx;
+		return std::tie(l.distance, l.imgIdx, l.trainIdx) < std::tie(r.distance, r.imgIdx, r.trainIdx);
 	});
 	// The best ones of every part of the picture. More would cost time and add nothing.
 	std::vector<bool> used(f.keys.size());
@@ -1672,7 +1801,7 @@ near_matches(const rift_s_world_anchor &a, unsigned camera, const Features &f, c
 			continue;
 		used[m.queryIdx] = true;
 		++bin;
-		const auto &w = a.indexed_world[m.trainIdx];
+		const auto &w = indexes.begin()[m.imgIdx]->world[m.trainIdx];
 		out.push_back({{float(w[0]), float(w[1]), float(w[2])}, {p.x, p.y}});
 	}
 	return out;
@@ -1729,6 +1858,248 @@ rift_s_world_anchor_find_near(rift_s_world_anchor *a,
 	return process(a, frames, count, nullptr, attitude, near_only ? expected : nullptr, expected_error_m,
 	               result);
 }
+/*!
+ * The landmarks that at least two cameras see in the last picture set, or one camera there and a moment before. When
+ * learning, nothing is taken from before, and nothing close to the head.
+ */
+static bool
+triangulate(rift_s_world_anchor &a,
+            const xrt_frame *const frames[],
+            const cv::Mat images[],
+            unsigned count,
+            const Transform &world_from_imu,
+            bool learning,
+            Keyframe &keyframe,
+            rift_s_world_anchor_result &result)
+{
+	const double min_depth = learning ? LEARN_MIN_DEPTH_M : 0.25;
+	const Features *features = a.features;
+	keyframe = {world_from_imu, {}, frames[0]->timestamp};
+	unsigned bins[RIFT_S_WORLD_MAX_CAMERAS][12]{}, source_points[RIFT_S_WORLD_MAX_CAMERAS]{};
+	std::vector<bool> used[RIFT_S_WORLD_MAX_CAMERAS];
+	std::vector<cv::Point2d> coverage[RIFT_S_WORLD_MAX_CAMERAS];
+	// Second-view pixels that already supplied a landmark. Live and reference second views
+	// are different images, so each keeps its own set.
+	std::vector<cv::Point2d> accepted[RIFT_S_WORLD_MAX_CAMERAS];
+	std::vector<cv::Point2d> accepted_reference[RIFT_S_WORLD_MAX_CAMERAS];
+	for (unsigned e = 0; e < count; ++e)
+		used[e].resize(features[e].keys.size());
+	// Front stereo, side/front overlaps, and the top camera supply room directions.
+	std::vector<std::array<unsigned, 2>> pairs = {{0, 1}, {2, 0}, {3, 1}, {4, 0}, {4, 1},
+	                                              {2, 4}, {3, 4}, {0, 2}, {1, 3}, {2, 3}};
+	double movement = a.reference_valid ? cv::norm(world_from_imu.t - a.reference_pose.t) : 0;
+	bool temporal = !learning && a.reference_valid && frames[0]->timestamp > a.reference_ns &&
+	                frames[0]->timestamp - a.reference_ns <= 2000000000LL && movement >= 0.05 &&
+	                movement <= 0.65 &&
+	                angle_between(world_from_imu, a.reference_pose) < 45 * M_PI / 180;
+	if (temporal)
+		for (unsigned e = 0; e < count; ++e)
+			pairs.push_back({e, e});
+	for (const auto &pair : pairs) {
+		unsigned first = pair[0], second = pair[1];
+		bool previous_capture = first == second;
+		if (first >= count || second >= count ||
+		    features[first].descriptors.rows < int(MIN_POINTS) ||
+		    features[second].descriptors.rows < int(MIN_POINTS))
+			continue;
+		rift_s_world_anchor_config stereo_config = a.config;
+		stereo_config.camera_count = 2;
+		stereo_config.camera[0] = a.config.camera[first];
+		stereo_config.camera[1] = a.config.camera[second];
+		stereo_config.imu_from_camera[0] = a.config.imu_from_camera[first];
+		stereo_config.imu_from_camera[1] = a.config.imu_from_camera[second];
+		if (previous_capture)
+			stereo_config.imu_from_camera[1] =
+			    pose(world_from_imu.inverse() * a.reference_pose *
+			         transform(a.config.imu_from_camera[second]));
+		Transform cameras[2] = {transform(stereo_config.imu_from_camera[0]),
+		                        transform(stereo_config.imu_from_camera[1])};
+		if (cv::norm(cameras[1].t - cameras[0].t) < 0.025)
+			continue;
+		StereoWarp temporal_warp;
+		auto &warp = previous_capture ? temporal_warp : a.warps[first][second];
+		if (!warp.initialized)
+			build_warp(warp, stereo_config, a.camera_rays[first]);
+		Features pair_features[2] = {features[first], previous_capture
+		                                                  ? a.reference_features[second]
+		                                                  : features[second]};
+		cv::Mat pair_images[2] = {images[first], previous_capture ? a.reference_images[second]
+		                                                          : images[second]};
+		auto stereo = stereo_matches(pair_features, pair_images, stereo_config, *a.orb, &warp);
+		result.stereo_matches += uint32_t(stereo.size());
+		for (const auto &m : stereo) {
+			cv::Point2d pixels[2] = {pair_features[0].keys[m.queryIdx].pt,
+			                         pair_features[1].keys[m.trainIdx].pt};
+			int bin = std::clamp(int(4 * pixels[0].x / frames[first]->width), 0, 3) +
+			          4 * std::clamp(int(3 * pixels[0].y / frames[first]->height), 0, 2);
+			if (used[first][m.queryIdx] || bins[first][bin] >= MAX_POINTS / 24 ||
+			    source_points[first] >= MAX_POINTS / (count == 2 ? 1 : count))
+				continue;
+			// One landmark per second-view pixel: independent first-view features
+			// converge onto the same second-view patch in repetitive texture, and each
+			// pairing triangulates a ghost landmark at another depth.
+			auto &seen = previous_capture ? accepted_reference[second] : accepted[second];
+			bool duplicate = false;
+			for (const auto &q : seen)
+				if (cv::norm(q - pixels[1]) < 1.0) {
+					duplicate = true;
+					break;
+				}
+			if (duplicate)
+				continue;
+			cv::Vec3d rays[2];
+			if (!unproject(stereo_config.camera[0], pixels[0], rays[0]) ||
+			    !unproject(stereo_config.camera[1], pixels[1], rays[1]))
+				continue;
+			cv::Vec3d d0 = cameras[0].r * rays[0], d1 = cameras[1].r * rays[1],
+			          baseline = cameras[1].t - cameras[0].t;
+			double dot = d0.dot(d1), denom = 1 - dot * dot;
+			if (denom < 0.000225)
+				continue;
+			double depth0 = (d0.dot(baseline) - dot * d1.dot(baseline)) / denom;
+			double depth1 = (dot * d0.dot(baseline) - d1.dot(baseline)) / denom;
+			if (depth0 < min_depth || depth0 > 8 || depth1 < min_depth || depth1 > 8)
+				continue;
+			cv::Vec3d point =
+			    (cameras[0].t + depth0 * d0 + cameras[1].t + depth1 * d1) * 0.5;
+			bool good = true;
+			for (unsigned eye = 0; eye < 2; ++eye) {
+				cv::Point2d projected;
+				if (!project(stereo_config.camera[eye],
+				             cameras[eye].inverse().apply(point), projected) ||
+				    cv::norm(projected - pixels[eye]) > 1.0)
+					good = false;
+			}
+			if (!good)
+				continue;
+			Point p;
+			p.world = world_from_imu.apply(point);
+			p.cameras[0] = first;
+			p.cameras[1] = second;
+			std::memcpy(p.descriptors[0].data(),
+			            pair_features[0].descriptors.ptr(m.queryIdx), 32);
+			std::memcpy(p.descriptors[1].data(),
+			            pair_features[1].descriptors.ptr(m.trainIdx), 32);
+			keyframe.points.push_back(p);
+			seen.push_back(pixels[1]);
+			used[first][m.queryIdx] = true;
+			++source_points[first];
+			coverage[first].push_back(pixels[0]);
+			if (!previous_capture)
+				coverage[second].push_back(pixels[1]);
+			++bins[first][bin];
+			++result.camera_points[first];
+			if (!previous_capture)
+				++result.camera_points[second];
+			if (keyframe.points.size() >= MAX_POINTS)
+				break;
+		}
+		if (keyframe.points.size() >= MAX_POINTS)
+			break;
+	}
+	// Keep enough baseline for temporal depth, but never bridge a stale pose interval.
+	if (!learning && (!a.reference_valid || movement >= 0.08 ||
+	    frames[0]->timestamp - a.reference_ns > 2000000000LL ||
+	    angle_between(world_from_imu, a.reference_pose) > 20 * M_PI / 180)) {
+		a.reference_valid = true;
+		a.reference_pose = world_from_imu;
+		a.reference_ns = frames[0]->timestamp;
+		for (unsigned e = 0; e < count; ++e) {
+			a.reference_images[e] = images[e].clone();
+			a.reference_features[e] = features[e];
+		}
+	}
+	result.triangulated = uint32_t(keyframe.points.size());
+	unsigned supported = 0;
+	for (unsigned e = 0; e < count; ++e)
+		supported +=
+		    result.camera_points[e] >= MIN_POINTS && spread(coverage[e], a.config.camera[e]);
+	if (keyframe.points.size() < MIN_POINTS || supported < 2) {
+		result.rejection = "triangulation";
+		return false;
+	}
+	return true;
+}
+//! The view that the others make up for best, or the number of them if there is none.
+static size_t
+most_redundant(const std::vector<Keyframe> &frames)
+{
+	size_t least = frames.size();
+	double redundancy = 1e9;
+	for (size_t i = 0; i < frames.size(); ++i) {
+		double nearest = 1e9;
+		for (size_t j = 0; j < frames.size(); ++j)
+			if (i != j)
+				nearest = std::min(nearest,
+				                   cv::norm(frames[i].world_from_imu.t - frames[j].world_from_imu.t) +
+				                       angle_between(frames[i].world_from_imu, frames[j].world_from_imu));
+		if (nearest < redundancy) {
+			redundancy = nearest;
+			least = i;
+		}
+	}
+	return least;
+}
+static bool
+frames_usable(const rift_s_world_anchor &a, const xrt_frame *const frames[], unsigned count)
+{
+	if (!frames[0] || frames[0]->timestamp <= 0)
+		return false;
+	for (unsigned e = 0; e < count; ++e) {
+		const auto *f = frames[e];
+		const auto &c = a.config.camera[e];
+		if (!f || f->timestamp != frames[0]->timestamp || f->format != XRT_FORMAT_L8 || !f->data ||
+		    f->width != uint32_t(c.roi.extent.w) || f->height != uint32_t(c.roi.extent.h) ||
+		    f->stride < f->width || f->size < (f->height - 1) * f->stride + f->width)
+			return false;
+	}
+	return true;
+}
+static void
+detect(rift_s_world_anchor &a, const xrt_frame *const frames[], unsigned count, bool just_seen, cv::Mat images[])
+{
+	const bool known = just_seen && a.features_ns == frames[0]->timestamp && a.features_of == frames[0]->data;
+	a.features_ns = 0;
+	for (unsigned e = 0; e < count; ++e) {
+		images[e] = cv::Mat(int(frames[e]->height), int(frames[e]->width), CV_8UC1, frames[e]->data,
+		                    frames[e]->stride);
+		if (known)
+			continue;
+		a.features[e] = {}; // The last descriptors may still be the reference's.
+		a.orb->detectAndCompute(images[e], cv::noArray(), a.features[e].keys, a.features[e].descriptors);
+	}
+	a.features_ns = frames[0]->timestamp;
+	a.features_of = frames[0]->data;
+}
+//! What the landmarks of these indexes say about a head that is expected here.
+static bool
+look_near(const rift_s_world_anchor &a,
+          std::initializer_list<const Index *> indexes,
+          unsigned count,
+          const xrt_quat &attitude,
+          const xrt_pose &expected,
+          float expected_error_m,
+          rift_s_world_anchor_result &result)
+{
+	std::vector<rift_s_world_anchor_observation> observations[RIFT_S_WORLD_MAX_CAMERAS];
+	const rift_s_world_anchor_observation *obs[RIFT_S_WORLD_MAX_CAMERAS]{};
+	uint32_t counts[RIFT_S_WORLD_MAX_CAMERAS]{};
+	for (unsigned e = 0; e < count; ++e) {
+		observations[e] = near_matches(a.config, indexes, e, a.features[e], transform(expected));
+		obs[e] = observations[e].data();
+		counts[e] = observations[e].size();
+	}
+	return rift_s_world_anchor_solve_rig_near(&a.config, obs, counts, count, &attitude, &expected, expected_error_m,
+	                                          &result);
+}
+static uint32_t
+all_inliers(const rift_s_world_anchor_result &result)
+{
+	uint32_t sum = 0;
+	for (uint32_t n : result.inliers)
+		sum += n;
+	return sum;
+}
 static bool
 process(rift_s_world_anchor *a,
         const xrt_frame *const frames[],
@@ -1743,17 +2114,10 @@ process(rift_s_world_anchor *a,
 		return false;
 	*result = {};
 	result->keyframes = uint32_t(a->frames.size());
-	if (!frames[0] || frames[0]->timestamp <= 0)
-		return false;
-	for (unsigned e = 0; e < count; ++e) {
-		const auto *f = frames[e];
-		const auto &c = a->config.camera[e];
-		if (!f || f->timestamp != frames[0]->timestamp || f->format != XRT_FORMAT_L8 || !f->data ||
-		    f->width != uint32_t(c.roi.extent.w) || f->height != uint32_t(c.roi.extent.h) ||
-		    f->stride < f->width || f->size < (f->height - 1) * f->stride + f->width) {
+	if (!frames_usable(*a, frames, count)) {
+		if (frames[0] && frames[0]->timestamp > 0)
 			result->rejection = "frame";
-			return false;
-		}
+		return false;
 	}
 	try {
 		size_t replace = a->frames.size();
@@ -1775,42 +2139,23 @@ process(rift_s_world_anchor *a,
 				}
 			}
 			// Evict the most redundant viewpoint rather than erase a unique room direction.
-			if (replace == a->frames.size() && a->frames.size() >= MAX_KEYFRAMES) {
-				double redundancy = 1e9;
-				for (size_t i = 0; i < a->frames.size(); ++i) {
-					double nearest = 1e9;
-					for (size_t j = 0; j < a->frames.size(); ++j)
-						if (i != j)
-							nearest = std::min(
-							    nearest, cv::norm(a->frames[i].world_from_imu.t -
-							                      a->frames[j].world_from_imu.t) +
-							                 angle_between(a->frames[i].world_from_imu,
-									               a->frames[j].world_from_imu));
-					if (nearest < redundancy) {
-						redundancy = nearest;
-						replace = i;
-					}
-				}
-			}
+			if (replace == a->frames.size() && a->frames.size() >= MAX_KEYFRAMES)
+				replace = most_redundant(a->frames);
 		}
-		Features features[RIFT_S_WORLD_MAX_CAMERAS];
 		cv::Mat images[RIFT_S_WORLD_MAX_CAMERAS];
-		for (unsigned e = 0; e < count; ++e) {
-			images[e] = cv::Mat(int(frames[e]->height), int(frames[e]->width), CV_8UC1, frames[e]->data,
-			                    frames[e]->stride);
-			a->orb->detectAndCompute(images[e], cv::noArray(), features[e].keys, features[e].descriptors);
-			result->features[e] = uint32_t(features[e].descriptors.rows);
-		}
+		detect(*a, frames, count, false, images);
+		for (unsigned e = 0; e < count; ++e)
+			result->features[e] = uint32_t(a->features[e].descriptors.rows);
 		if (trusted) {
 			Transform world_from_imu = transform(*trusted);
 			if (attitude && !a->frames.empty()) {
-				build_index(*a);
+				build_index(a->index, a->frames);
 				std::vector<rift_s_world_anchor_observation> matched[RIFT_S_WORLD_MAX_CAMERAS];
 				const rift_s_world_anchor_observation *obs[RIFT_S_WORLD_MAX_CAMERAS]{};
 				uint32_t counts[RIFT_S_WORLD_MAX_CAMERAS]{};
 				unsigned overlap = 0;
 				for (unsigned e = 0; e < count; ++e) {
-					matched[e] = room_matches(*a, features[e]);
+					matched[e] = room_matches(a->index, a->features[e]);
 					obs[e] = matched[e].data();
 					counts[e] = uint32_t(matched[e].size());
 					overlap += counts[e] >= MIN_POINTS;
@@ -1828,150 +2173,9 @@ process(rift_s_world_anchor *a,
 					}
 				}
 			}
-			Keyframe keyframe{world_from_imu, {}, frames[0]->timestamp};
-			unsigned bins[RIFT_S_WORLD_MAX_CAMERAS][12]{}, source_points[RIFT_S_WORLD_MAX_CAMERAS]{};
-			std::vector<bool> used[RIFT_S_WORLD_MAX_CAMERAS];
-			std::vector<cv::Point2d> coverage[RIFT_S_WORLD_MAX_CAMERAS];
-			// Second-view pixels that already supplied a landmark. Live and reference second views
-			// are different images, so each keeps its own set.
-			std::vector<cv::Point2d> accepted[RIFT_S_WORLD_MAX_CAMERAS];
-			std::vector<cv::Point2d> accepted_reference[RIFT_S_WORLD_MAX_CAMERAS];
-			for (unsigned e = 0; e < count; ++e)
-				used[e].resize(features[e].keys.size());
-			// Front stereo, side/front overlaps, and the top camera supply room directions.
-			std::vector<std::array<unsigned, 2>> pairs = {{0, 1}, {2, 0}, {3, 1}, {4, 0}, {4, 1},
-			                                              {2, 4}, {3, 4}, {0, 2}, {1, 3}, {2, 3}};
-			double movement = a->reference_valid ? cv::norm(world_from_imu.t - a->reference_pose.t) : 0;
-			bool temporal = a->reference_valid && frames[0]->timestamp > a->reference_ns &&
-			                frames[0]->timestamp - a->reference_ns <= 2000000000LL && movement >= 0.05 &&
-			                movement <= 0.65 &&
-			                angle_between(world_from_imu, a->reference_pose) < 45 * M_PI / 180;
-			if (temporal)
-				for (unsigned e = 0; e < count; ++e)
-					pairs.push_back({e, e});
-			for (const auto &pair : pairs) {
-				unsigned first = pair[0], second = pair[1];
-				bool previous_capture = first == second;
-				if (first >= count || second >= count ||
-				    features[first].descriptors.rows < int(MIN_POINTS) ||
-				    features[second].descriptors.rows < int(MIN_POINTS))
-					continue;
-				rift_s_world_anchor_config stereo_config = a->config;
-				stereo_config.camera_count = 2;
-				stereo_config.camera[0] = a->config.camera[first];
-				stereo_config.camera[1] = a->config.camera[second];
-				stereo_config.imu_from_camera[0] = a->config.imu_from_camera[first];
-				stereo_config.imu_from_camera[1] = a->config.imu_from_camera[second];
-				if (previous_capture)
-					stereo_config.imu_from_camera[1] =
-					    pose(world_from_imu.inverse() * a->reference_pose *
-					         transform(a->config.imu_from_camera[second]));
-				Transform cameras[2] = {transform(stereo_config.imu_from_camera[0]),
-				                        transform(stereo_config.imu_from_camera[1])};
-				if (cv::norm(cameras[1].t - cameras[0].t) < 0.025)
-					continue;
-				StereoWarp temporal_warp;
-				auto &warp = previous_capture ? temporal_warp : a->warps[first][second];
-				if (!warp.initialized)
-					build_warp(warp, stereo_config, a->camera_rays[first]);
-				Features pair_features[2] = {features[first], previous_capture
-				                                                  ? a->reference_features[second]
-				                                                  : features[second]};
-				cv::Mat pair_images[2] = {images[first], previous_capture ? a->reference_images[second]
-				                                                          : images[second]};
-				auto stereo = stereo_matches(pair_features, pair_images, stereo_config, *a->orb, &warp);
-				result->stereo_matches += uint32_t(stereo.size());
-				for (const auto &m : stereo) {
-					cv::Point2d pixels[2] = {pair_features[0].keys[m.queryIdx].pt,
-					                         pair_features[1].keys[m.trainIdx].pt};
-					int bin = std::clamp(int(4 * pixels[0].x / frames[first]->width), 0, 3) +
-					          4 * std::clamp(int(3 * pixels[0].y / frames[first]->height), 0, 2);
-					if (used[first][m.queryIdx] || bins[first][bin] >= MAX_POINTS / 24 ||
-					    source_points[first] >= MAX_POINTS / (count == 2 ? 1 : count))
-						continue;
-					// One landmark per second-view pixel: independent first-view features
-					// converge onto the same second-view patch in repetitive texture, and each
-					// pairing triangulates a ghost landmark at another depth.
-					auto &seen = previous_capture ? accepted_reference[second] : accepted[second];
-					bool duplicate = false;
-					for (const auto &q : seen)
-						if (cv::norm(q - pixels[1]) < 1.0) {
-							duplicate = true;
-							break;
-						}
-					if (duplicate)
-						continue;
-					cv::Vec3d rays[2];
-					if (!unproject(stereo_config.camera[0], pixels[0], rays[0]) ||
-					    !unproject(stereo_config.camera[1], pixels[1], rays[1]))
-						continue;
-					cv::Vec3d d0 = cameras[0].r * rays[0], d1 = cameras[1].r * rays[1],
-					          baseline = cameras[1].t - cameras[0].t;
-					double dot = d0.dot(d1), denom = 1 - dot * dot;
-					if (denom < 0.000225)
-						continue;
-					double depth0 = (d0.dot(baseline) - dot * d1.dot(baseline)) / denom;
-					double depth1 = (dot * d0.dot(baseline) - d1.dot(baseline)) / denom;
-					if (depth0 < 0.25 || depth0 > 8 || depth1 < 0.25 || depth1 > 8)
-						continue;
-					cv::Vec3d point =
-					    (cameras[0].t + depth0 * d0 + cameras[1].t + depth1 * d1) * 0.5;
-					bool good = true;
-					for (unsigned eye = 0; eye < 2; ++eye) {
-						cv::Point2d projected;
-						if (!project(stereo_config.camera[eye],
-						             cameras[eye].inverse().apply(point), projected) ||
-						    cv::norm(projected - pixels[eye]) > 1.0)
-							good = false;
-					}
-					if (!good)
-						continue;
-					Point p;
-					p.world = world_from_imu.apply(point);
-					p.cameras[0] = first;
-					p.cameras[1] = second;
-					std::memcpy(p.descriptors[0].data(),
-					            pair_features[0].descriptors.ptr(m.queryIdx), 32);
-					std::memcpy(p.descriptors[1].data(),
-					            pair_features[1].descriptors.ptr(m.trainIdx), 32);
-					keyframe.points.push_back(p);
-					seen.push_back(pixels[1]);
-					used[first][m.queryIdx] = true;
-					++source_points[first];
-					coverage[first].push_back(pixels[0]);
-					if (!previous_capture)
-						coverage[second].push_back(pixels[1]);
-					++bins[first][bin];
-					++result->camera_points[first];
-					if (!previous_capture)
-						++result->camera_points[second];
-					if (keyframe.points.size() >= MAX_POINTS)
-						break;
-				}
-				if (keyframe.points.size() >= MAX_POINTS)
-					break;
-			}
-			// Keep enough baseline for temporal depth, but never bridge a stale pose interval.
-			if (!a->reference_valid || movement >= 0.08 ||
-			    frames[0]->timestamp - a->reference_ns > 2000000000LL ||
-			    angle_between(world_from_imu, a->reference_pose) > 20 * M_PI / 180) {
-				a->reference_valid = true;
-				a->reference_pose = world_from_imu;
-				a->reference_ns = frames[0]->timestamp;
-				for (unsigned e = 0; e < count; ++e) {
-					a->reference_images[e] = images[e].clone();
-					a->reference_features[e] = features[e];
-				}
-			}
-			result->triangulated = uint32_t(keyframe.points.size());
-			unsigned supported = 0;
-			for (unsigned e = 0; e < count; ++e)
-				supported +=
-				    result->camera_points[e] >= MIN_POINTS && spread(coverage[e], a->config.camera[e]);
-			if (keyframe.points.size() < MIN_POINTS || supported < 2) {
-				result->rejection = "triangulation";
+			Keyframe keyframe;
+			if (!triangulate(*a, frames, images, count, world_from_imu, false, keyframe, *result))
 				return false;
-			}
 			if (replace < a->frames.size()) {
 				if (cv::norm(a->frames[replace].world_from_imu.t - world_from_imu.t) < 0.2 &&
 				    angle_between(a->frames[replace].world_from_imu, world_from_imu) <
@@ -1982,32 +2186,58 @@ process(rift_s_world_anchor *a,
 				a->frames[replace] = std::move(keyframe);
 			} else
 				a->frames.push_back(std::move(keyframe));
-			a->index_dirty = true;
-			a->knn_cache[0].clear();
-			a->knn_cache[1].clear();
+			a->index.invalidate();
 			result->recorded = true;
 			result->keyframes = uint32_t(a->frames.size());
 			return true;
 		}
 		if (a->frames.empty())
 			return false;
-		build_index(*a);
-		std::vector<rift_s_world_anchor_observation> observations[RIFT_S_WORLD_MAX_CAMERAS];
-		const rift_s_world_anchor_observation *obs[RIFT_S_WORLD_MAX_CAMERAS]{};
-		uint32_t counts[RIFT_S_WORLD_MAX_CAMERAS]{};
-		for (unsigned e = 0; e < count; ++e) {
-			observations[e] = expected ? near_matches(*a, e, features[e], transform(*expected))
-			                           : room_matches(*a, features[e]);
-			obs[e] = observations[e].data();
-			counts[e] = observations[e].size();
-		}
+		const bool learned = !a->learned.empty();
 		rift_s_world_anchor_result solved{};
 		bool ok;
 		if (expected) {
-			ok = rift_s_world_anchor_solve_rig_near(&a->config, obs, counts, count, attitude, expected,
-			                                        expected_error_m, &solved);
+			build_index(a->index, a->frames);
+			ok = look_near(*a, {&a->index}, count, *attitude, *expected, expected_error_m, solved);
+			// The room setup's own landmarks are placed best, so the learned ones only help out.
+			if (learned && (!ok || solved.sure_cameras < 2 || all_inliers(solved) < LEARN_MIN_INLIERS)) {
+				build_index(a->learned_index, a->learned);
+				rift_s_world_anchor_result both{};
+				if (look_near(*a, {&a->index, &a->learned_index}, count, *attitude, *expected, expected_error_m,
+				              both) &&
+				    (!ok || all_inliers(both) > all_inliers(solved))) {
+					ok = true;
+					solved = both;
+					solved.with_learned = true;
+				}
+			}
 		} else {
+			// In turns, so that a look doesn't take longer.
+			bool with_learned = false;
+			if (learned) {
+				const unsigned turn = a->whole_looks++;
+				with_learned = a->fits == rift_s_world_anchor::Fits::UNKNOWN ? turn % 2 == 1
+				                                                             : (turn % 3 == 2) == (a->fits == rift_s_world_anchor::Fits::SAVED);
+			}
+			Index &index = with_learned ? a->learned_index : a->index;
+			build_index(index, with_learned ? a->learned : a->frames);
+			std::vector<rift_s_world_anchor_observation> observations[RIFT_S_WORLD_MAX_CAMERAS];
+			const rift_s_world_anchor_observation *obs[RIFT_S_WORLD_MAX_CAMERAS]{};
+			uint32_t counts[RIFT_S_WORLD_MAX_CAMERAS]{};
+			for (unsigned e = 0; e < count; ++e) {
+				observations[e] = room_matches(index, a->features[e]);
+				obs[e] = observations[e].data();
+				counts[e] = observations[e].size();
+			}
 			ok = rift_s_world_anchor_solve_rig_gravity(&a->config, obs, counts, count, attitude, &solved);
+			solved.with_learned = with_learned;
+		}
+		if (ok && learned) {
+			// A quick look can do with few saved landmarks, too few for a look at the whole map. That says nothing.
+			if (solved.with_learned)
+				a->fits = rift_s_world_anchor::Fits::LEARNED;
+			else if (!expected || all_inliers(solved) >= WELL_KNOWN_INLIERS)
+				a->fits = rift_s_world_anchor::Fits::SAVED;
 		}
 		solved.searched_near = expected != nullptr;
 		for (unsigned e = 0; e < count; ++e)
@@ -2015,6 +2245,95 @@ process(rift_s_world_anchor *a,
 		solved.keyframes = result->keyframes;
 		*result = solved;
 		return ok;
+	} catch (const cv::Exception &) {
+		result->rejection = "opencv";
+		return false;
+	}
+}
+bool
+rift_s_world_anchor_learn(rift_s_world_anchor *a,
+                          const xrt_frame *const frames[],
+                          unsigned count,
+                          const xrt_quat *attitude,
+                          const xrt_pose *world_from_imu,
+                          rift_s_world_anchor_result *result)
+{
+	if (!a || !frames || !result || count < 2 || count > camera_count(a->config))
+		return false;
+	*result = {};
+	result->keyframes = uint32_t(a->learned.size());
+	if (a->frames.empty() || !attitude || !world_from_imu || !finite_pose(*world_from_imu) ||
+	    !finite_pose({*attitude, {0, 0, 0}}) || !near_matches_supported() || !frames_usable(*a, frames, count)) {
+		result->rejection = "input";
+		return false;
+	}
+	try {
+		const Transform here = transform(*world_from_imu);
+		size_t same_place = 0, oldest = a->learned.size();
+		for (size_t i = 0; i < a->learned.size(); ++i) {
+			const auto &k = a->learned[i];
+			if (cv::norm(here.t - k.world_from_imu.t) >= 0.2 ||
+			    angle_between(here, k.world_from_imu) >= 15 * M_PI / 180)
+				continue;
+			// More of the same light would push out what was learned in another.
+			const int64_t age_ns = frames[0]->timestamp - k.last_refresh_ns;
+			if (k.last_refresh_ns > 0 && age_ns >= 0 && age_ns < LEARN_SAME_PLACE_NS) {
+				result->rejection = "just_learned";
+				return false;
+			}
+			if (same_place++ == 0)
+				oldest = i;
+		}
+		cv::Mat images[RIFT_S_WORLD_MAX_CAMERAS];
+		detect(*a, frames, count, true, images);
+
+		// Errors would add up if a learned view could vouch for the next one, so only the room setup's landmarks may.
+		build_index(a->index, a->frames);
+		rift_s_world_anchor_result known{};
+		const bool found = look_near(*a, {&a->index}, count, *attitude, *world_from_imu, 0, known);
+		known.keyframes = result->keyframes;
+		*result = known;
+		result->relocalized = false;
+		for (unsigned e = 0; e < count; ++e)
+			result->features[e] = uint32_t(a->features[e].descriptors.rows);
+		if (!found || known.sure_cameras < 2 || all_inliers(known) < LEARN_MIN_INLIERS) {
+			result->rejection = "not_confirmed";
+			return false;
+		}
+		const Transform seen = transform(known.world_from_imu);
+		if (cv::norm(seen.t - here.t) > LEARN_MAX_OFF_M || angle_between(seen, here) > LEARN_MAX_OFF_RAD) {
+			result->rejection = "elsewhere";
+			return false;
+		}
+		if (!a->learned.empty()) {
+			build_index(a->learned_index, a->learned);
+			look_near(*a, {&a->index, &a->learned_index}, count, *attitude, *world_from_imu, 0, known);
+		}
+		if (all_inliers(known) >= WELL_KNOWN_INLIERS) {
+			result->rejection = "well_known";
+			return false;
+		}
+		// Half way between head tracking and what the saved landmarks say on this very picture, so that a view is off
+		// by half of the difference at most and not by all of it. Both have the same up direction.
+		cv::Vec3d turn;
+		cv::Rodrigues(here.r.t() * seen.r, turn);
+		cv::Matx33d half;
+		cv::Rodrigues(turn * 0.5, half);
+		const Transform place{here.r * half, (here.t + seen.t) * 0.5};
+		Keyframe keyframe;
+		if (!triangulate(*a, frames, images, count, place, true, keyframe, *result))
+			return false;
+		// The oldest come first.
+		if (same_place >= MAX_LEARNED_PER_PLACE)
+			a->learned.erase(a->learned.begin() + oldest);
+		else if (a->learned.size() >= MAX_LEARNED)
+			a->learned.erase(a->learned.begin() + most_redundant(a->learned));
+		a->learned.push_back(std::move(keyframe));
+		a->learned_index.invalidate();
+		result->rejection = nullptr;
+		result->recorded = true;
+		result->keyframes = uint32_t(a->learned.size());
+		return true;
 	} catch (const cv::Exception &) {
 		result->rejection = "opencv";
 		return false;

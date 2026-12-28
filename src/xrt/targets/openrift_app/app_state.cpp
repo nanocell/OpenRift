@@ -171,7 +171,7 @@ Watcher::run()
 		}
 
 		std::unique_lock lock(mutex);
-		if (!f.headset || f.usb3)
+		if (!f.headset || f.whole())
 			half_since = -1;
 		else if (half_since < 0)
 			half_since = now_seconds();

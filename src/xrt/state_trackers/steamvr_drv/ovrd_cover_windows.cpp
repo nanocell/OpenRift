@@ -7,6 +7,7 @@
 #include "ovrd_cover_windows.hpp"
 
 #include "os/os_file.h"
+#include "util/u_private.h"
 #include "ovrd_cover.hpp"
 #include "ovrd_theme.hpp"
 #include "ovrd_trigger_share.hpp"
@@ -33,8 +34,10 @@ say(const char *format, Arguments... arguments)
 {
 	SYSTEMTIME t;
 	GetLocalTime(&t);
-	fprintf(stderr, "%02d:%02d:%02d.%03d island: cover ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
-	fprintf(stderr, format, arguments...);
+	char text[2048] = {};
+	snprintf(text, sizeof(text), format, arguments...);
+	u_private_mask(text, sizeof(text)); // Logs get posted publicly.
+	fprintf(stderr, "%02d:%02d:%02d.%03d island: cover %s", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, text);
 }
 
 constexpr int kWidth = 1024, kHeight = 256;

@@ -104,13 +104,23 @@ struct Images
 {
 	cv::Mat images[RIFT_S_WORLD_MAX_CAMERAS];
 	xrt_frame frames[RIFT_S_WORLD_MAX_CAMERAS]{};
-	Images(const rift_s_world_anchor_config &c, float head_x = 0, float yaw = 0)
+	//! In other light, only that share of the room looks as it did.
+	Images(const rift_s_world_anchor_config &c, float head_x = 0, float yaw = 0, double same = 1)
 	{
 		cv::Mat small(160, 200, CV_8UC1);
 		cv::RNG random(19);
 		random.fill(small, cv::RNG::UNIFORM, 0, 256);
 		cv::Mat texture;
 		cv::resize(small, texture, {2000, 1600}, 0, 0, cv::INTER_CUBIC);
+		if (same < 1) {
+			cv::Mat other;
+			random.fill(small, cv::RNG::UNIFORM, 0, 256);
+			cv::resize(small, other, {2000, 1600}, 0, 0, cv::INTER_CUBIC);
+			for (int y = 0; y < 1600; y += 100)
+				for (int x = 0; x < 2000; x += 100)
+					if (random.uniform(0.0, 1.0) >= same)
+						other(cv::Rect(x, y, 100, 100)).copyTo(texture(cv::Rect(x, y, 100, 100)));
+		}
 		for (unsigned e = 0; e < (c.camera_count ? c.camera_count : 2); ++e) {
 			cv::Mat map(480, 640, CV_32FC2);
 			for (int y = 0; y < 480; ++y)
@@ -924,6 +934,184 @@ TEST_CASE("A head that slipped is found near its expected place, and quicker tha
 	CHECK_FALSE(rift_s_world_anchor_find_near(map.get(), now, 2, &trusted.orientation, &wrong, 0.15f, &result));
 }
 
+TEST_CASE("The room is learned in other light, but only where the saved one confirms the place")
+{
+	const auto c = calibration(false);
+	const std::string path = "/tmp/rift-s-learned-" + std::to_string(getpid());
+	const auto read = [](const std::string &name) {
+		std::ifstream file(name, std::ios::binary);
+		return std::string(std::istreambuf_iterator<char>(file), {});
+	};
+	Images day(c), evening(c, 0, 0, 0.18), later(c, 0.1f, 0.05f, 0.18), night(c, 0, 0, 0);
+	const xrt_frame *in_the_day[2] = {&day.frames[0], &day.frames[1]};
+	const xrt_frame *in_the_evening[2] = {&evening.frames[0], &evening.frames[1]};
+	const xrt_frame *turned[2] = {&later.frames[0], &later.frames[1]};
+	const xrt_frame *at_night[2] = {&night.frames[0], &night.frames[1]};
+	const xrt_pose here = XRT_POSE_IDENTITY;
+	const xrt_quat level = XRT_QUAT_IDENTITY;
+	const xrt_pose truth = {{0, float(std::sin(0.025)), 0, float(std::cos(0.025))}, {0.1f, 0, 0}};
+	const auto sum = [](const rift_s_world_anchor_result &r) { return r.inliers[0] + r.inliers[1]; };
+	rift_s_world_anchor_result r{};
+	std::string map_file;
+	{
+		Anchor map(rift_s_world_anchor_create(&c, path.c_str()), rift_s_world_anchor_destroy);
+		REQUIRE(map);
+		// Without a saved room there is nothing that could confirm a place.
+		CHECK_FALSE(rift_s_world_anchor_learn(map.get(), in_the_evening, 2, &level, &here, &r));
+		REQUIRE(rift_s_world_anchor_process_rig(map.get(), in_the_day, 2, &here, &r));
+		REQUIRE(rift_s_world_anchor_save(map.get()));
+		map_file = read(path);
+		CHECK_FALSE(rift_s_world_anchor_save_learned(map.get()));
+
+		CHECK_FALSE(rift_s_world_anchor_learn(map.get(), in_the_day, 2, &level, &here, &r));
+		CHECK(std::string(r.rejection) == "well_known");
+		CHECK_FALSE(rift_s_world_anchor_learn(map.get(), at_night, 2, &level, &here, &r));
+		CHECK(std::string(r.rejection) == "not_confirmed");
+		// Head tracking slipped.
+		for (float off : {0.05f, -0.08f}) {
+			xrt_pose slipped = here;
+			slipped.position.x += off;
+			CHECK_FALSE(rift_s_world_anchor_learn(map.get(), in_the_evening, 2, &level, &slipped, &r));
+			CHECK(std::string(r.rejection) == "elsewhere");
+		}
+		rift_s_world_anchor_result before{};
+		rift_s_world_anchor_find_near(map.get(), turned, 2, &level, &truth, 0, &before);
+		CHECK_FALSE(before.with_learned);
+
+		// As far off as is still accepted.
+		xrt_pose nearly = here;
+		nearly.position.x = 0.025f;
+		const bool learned = rift_s_world_anchor_learn(map.get(), in_the_evening, 2, &level, &nearly, &r);
+		CAPTURE(r.rejection ? r.rejection : "", r.inliers[0], r.inliers[1], r.triangulated);
+		REQUIRE(learned);
+		CHECK(r.recorded);
+		CHECK(r.keyframes == 1);
+		CHECK_FALSE(rift_s_world_anchor_learn(map.get(), in_the_evening, 2, &level, &here, &r));
+		CHECK(std::string(r.rejection) == "just_learned");
+		REQUIRE(rift_s_world_anchor_save_learned(map.get()));
+		// The room that was saved stays exactly as it was.
+		CHECK(read(path) == map_file);
+		REQUIRE(rift_s_world_anchor_save(map.get()));
+		CHECK(read(path) == map_file);
+	}
+	const std::string learned_file = read(path + ".learned");
+	const auto finds_all_of_it = [&](rift_s_world_anchor *map) {
+		// The whole room is searched in turns, by the saved and by the learned landmarks.
+		bool found = false;
+		for (int i = 0; i < 3; ++i)
+			if (rift_s_world_anchor_process_rig_gravity(map, turned, 2, nullptr, &level, &r) && r.with_learned &&
+			    sum(r) > 200) {
+				// The view was learned 2.5 cm off, but the saved landmarks held it back.
+				CHECK(cv::norm(translation(r.world_from_imu) - translation(truth)) < 0.018);
+				found = true;
+			}
+		return found;
+	};
+	{
+		Anchor map(rift_s_world_anchor_create(&c, path.c_str()), rift_s_world_anchor_destroy);
+		REQUIRE(map);
+		CHECK(finds_all_of_it(map.get()));
+		// What was cancelled comes back with the map.
+		rift_s_world_anchor_clear(map.get());
+		REQUIRE(rift_s_world_anchor_reload(map.get()));
+		CHECK(finds_all_of_it(map.get()));
+		// A picture in which the saved room can't be seen at all is still recognised near its place.
+		CHECK_FALSE(rift_s_world_anchor_learn(map.get(), turned, 2, &level, &truth, &r));
+		CHECK(std::string(r.rejection) == "well_known");
+	}
+	SECTION("A damaged file is left out, the map stays")
+	{
+		for (size_t at : {size_t(0), size_t(4), size_t(9), learned_file.size() / 2, learned_file.size() - 1}) {
+			CAPTURE(at);
+			std::string damaged = learned_file;
+			damaged[at] = char(damaged[at] ^ 0x15);
+			std::ofstream(path + ".learned", std::ios::binary) << damaged;
+			Anchor map(rift_s_world_anchor_create(&c, path.c_str()), rift_s_world_anchor_destroy);
+			CHECK(rift_s_world_anchor_has_map(map.get()));
+			CHECK_FALSE(finds_all_of_it(map.get()));
+		}
+		std::ofstream(path + ".learned", std::ios::binary) << learned_file.substr(0, learned_file.size() / 2);
+		Anchor map(rift_s_world_anchor_create(&c, path.c_str()), rift_s_world_anchor_destroy);
+		CHECK(rift_s_world_anchor_has_map(map.get()));
+		CHECK_FALSE(finds_all_of_it(map.get()));
+	}
+	SECTION("A new room setup makes them void")
+	{
+		{
+			Anchor map(rift_s_world_anchor_create(&c, path.c_str()), rift_s_world_anchor_destroy);
+			rift_s_world_anchor_clear(map.get());
+			xrt_pose elsewhere = here;
+			elsewhere.position.x = 1;
+			REQUIRE(rift_s_world_anchor_process_rig(map.get(), in_the_day, 2, &elsewhere, &r));
+			REQUIRE(rift_s_world_anchor_save(map.get()));
+			CHECK_FALSE(rift_s_world_anchor_save_learned(map.get()));
+		}
+		REQUIRE(read(path + ".learned") == learned_file);
+		Anchor map(rift_s_world_anchor_create(&c, path.c_str()), rift_s_world_anchor_destroy);
+		for (int i = 0; i < 2; ++i) {
+			rift_s_world_anchor_process_rig_gravity(map.get(), turned, 2, nullptr, &level, &r);
+			CHECK_FALSE(r.with_learned);
+		}
+	}
+	SECTION("They help near the expected place, where the saved room doesn't suffice")
+	{
+		// From another side of the room, the saved landmarks that still look the same are few.
+		Images mostly(c, 0.1f, 0.05f, 0.18), same(c, 0.1f, 0.05f);
+		for (unsigned e = 0; e < 2; ++e)
+			for (int y = 0; y < 480; y += 40)
+				for (int x = 0; x < 640; x += 40) {
+					// Only what changed since the day stays visible.
+					const cv::Rect part(x, y, 40, 40);
+					if (cv::norm(same.images[e](part), mostly.images[e](part), cv::NORM_L1) < 40 * 40 * 20)
+						mostly.images[e](part) = 128;
+				}
+		const xrt_frame *only_new[2] = {&mostly.frames[0], &mostly.frames[1]};
+		Anchor map(rift_s_world_anchor_create(&c, path.c_str()), rift_s_world_anchor_destroy);
+		REQUIRE(rift_s_world_anchor_find_near(map.get(), only_new, 2, &level, &truth, 0.03f, &r));
+		CHECK(r.with_learned);
+		CHECK(r.sure_cameras == 2);
+		CHECK(cv::norm(translation(r.world_from_imu) - translation(truth)) < 0.02);
+		// Now that they are known to fit the light, they get two looks at the whole room of three.
+		int by_learned = 0;
+		for (int i = 0; i < 6; ++i) {
+			const bool found = rift_s_world_anchor_process_rig_gravity(map.get(), only_new, 2, nullptr, &level, &r);
+			CHECK(found == r.with_learned);
+			by_learned += r.with_learned;
+		}
+		CHECK(by_learned == 4);
+		// In the evening a quick look can do with the few saved landmarks. A look at the whole room can't.
+		REQUIRE(rift_s_world_anchor_find_near(map.get(), in_the_evening, 2, &level, &here, 0.03f, &r));
+		CHECK_FALSE(r.with_learned);
+		CAPTURE(sum(r));
+		Images nothing(c);
+		for (auto &image : nothing.images)
+			image = cv::Scalar(100); // No look at this changes the turns.
+		const xrt_frame *empty[2] = {&nothing.frames[0], &nothing.frames[1]};
+		by_learned = 0;
+		for (int i = 0; i < 6; ++i) {
+			rift_s_world_anchor_process_rig_gravity(map.get(), empty, 2, nullptr, &level, &r);
+			by_learned += r.with_learned;
+		}
+		CHECK(by_learned == 4);
+		// They can't vouch for a new view.
+		CHECK_FALSE(rift_s_world_anchor_learn(map.get(), only_new, 2, &level, &truth, &r));
+		CHECK(std::string(r.rejection) == "not_confirmed");
+		// In the day the saved room answers alone, as ever.
+		REQUIRE(rift_s_world_anchor_find_near(map.get(), in_the_day, 2, &level, &here, 0.03f, &r));
+		CHECK_FALSE(r.with_learned);
+		by_learned = 0;
+		for (auto &image : evening.images)
+			image = cv::Scalar(100); // Nothing to see, so that no look changes the turns.
+		for (int i = 0; i < 6; ++i) {
+			rift_s_world_anchor_process_rig_gravity(map.get(), in_the_evening, 2, nullptr, &level, &r);
+			by_learned += r.with_learned;
+		}
+		CHECK(by_learned == 2);
+	}
+	std::remove(path.c_str());
+	std::remove((path + ".learned").c_str());
+}
+
 TEST_CASE("A single camera on one wall doesn't pull the head away, several cameras do")
 {
 	auto c = calibration(false);
@@ -1067,6 +1255,18 @@ TEST_CASE("Speed of a look at the room", "[.speed]")
 			       r.matches[2], r.matches[3], r.matches[4], r.inliers[0], r.inliers[1], r.inliers[2], r.inliers[3],
 			       r.inliers[4], r.world_from_imu.position.x, r.world_from_imu.position.y, r.world_from_imu.position.z);
 		}
+	Images evening(c, 0, 0, 0.03);
+	for (unsigned e = 0; e < 5; ++e)
+		f[e] = &evening.frames[e];
+	const xrt_pose here = XRT_POSE_IDENTITY;
+	rift_s_world_anchor_find_near(map.get(), f, 5, &level, &here, 0.03f, &r);
+	for (int i = 0; i < 2; ++i) {
+		auto start = cv::getTickCount();
+		bool ok = rift_s_world_anchor_learn(map.get(), f, 5, &level, &here, &r);
+		printf("learn ok=%d %.0f ms, %s, points %u, inliers %u/%u/%u/%u/%u\n", ok,
+		       (cv::getTickCount() - start) * 1000 / cv::getTickFrequency(), r.rejection ? r.rejection : "-",
+		       r.triangulated, r.inliers[0], r.inliers[1], r.inliers[2], r.inliers[3], r.inliers[4]);
+	}
 }
 
 TEST_CASE("Automatic room updates reject VIO drift in an overlapping view")

@@ -120,6 +120,9 @@ struct constellation_constrained_config
 	 * must pass a chi-square test at the given standard-normal quantile (Wilson-Hilferty). The noise
 	 * is a proposed value pending measurement from replayed frames; zero disables the test. */
 	double bearing_noise_std_rad;
+	/*! How far a light is from where the ring's model and the cameras' places say, on top of that. For the same test,
+	 * with a trusted position and heading. */
+	double model_noise_std_m;
 	double cold_fit_quantile_z;
 	/*! With this many lights the ring cannot be somewhere else, and what is left are errors of the cameras and of the
 	 * ring itself, which grow with every light. The chi-square limit is then this many times higher. */

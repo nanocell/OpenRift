@@ -2346,6 +2346,31 @@ world_read_command(struct rift_s_tracker *t)
 //! How long a vote for where the room is waits for the next one that agrees.
 #define RIFT_S_WORLD_VOTE_AGE_NS (5LL * U_TIME_1S_IN_NS)
 
+//! A view is only learned after head tracking has agreed with the saved room for this long and this often.
+#define RIFT_S_WORLD_LEARN_AFTER_NS (20LL * U_TIME_1S_IN_NS)
+#define RIFT_S_WORLD_LEARN_AFTER_LOOKS 10
+//! It takes about as long as a few quick looks, so not often.
+#define RIFT_S_WORLD_LEARN_EVERY_NS (10LL * U_TIME_1S_IN_NS)
+//! Quick looks that find more than this many landmarks don't need help.
+#define RIFT_S_WORLD_LEARN_BELOW_INLIERS 80
+
+static void
+world_learn(struct rift_s_tracker *t,
+            const struct xrt_frame *const frames[],
+            const struct xrt_quat *attitude,
+            const struct xrt_pose *world_from_imu)
+{
+	struct rift_s_world_anchor_result r = {0};
+	const timepoint_ns start_ns = os_monotonic_get_ns();
+	const bool learned =
+	    rift_s_world_anchor_learn(t->world_anchor, frames, RIFT_S_CAMERA_COUNT, attitude, world_from_imu, &r);
+	const double ms = (double)(os_monotonic_get_ns() - start_ns) / U_TIME_1MS_IN_NS;
+	const bool saved = learned && rift_s_world_anchor_save_learned(t->world_anchor);
+	RIFT_S_INFO("Room view learned=%d saved=%d views=%u ms=%.1f points=%u inliers=%u/%u/%u/%u/%u reason=%s", learned,
+	            saved, r.keyframes, ms, r.triangulated, r.inliers[0], r.inliers[1], r.inliers[2], r.inliers[3],
+	            r.inliers[4], r.rejection ? r.rejection : "none");
+}
+
 static void *
 rift_s_world_thread(void *ptr)
 {
@@ -2353,6 +2378,9 @@ rift_s_world_thread(void *ptr)
 	timepoint_ns last_attempt_log_ns = 0, last_whole_map_log_ns = 0;
 	uint64_t attempts = 0, usable = 0;
 	uint32_t near_misses = 0;
+	timepoint_ns agrees_since_ns = 0, learn_tried_ns = 0;
+	uint64_t agrees_generation = 0;
+	uint32_t agrees = 0;
 	uint64_t fail_paused = 0, fail_sample = 0, fail_gap = 0, fail_flags = 0, fail_generation = 0,
 	         fail_guard = 0;
 	os_thread_helper_lock(&t->world_thread);
@@ -2512,7 +2540,7 @@ rift_s_world_thread(void *ptr)
 				            "inliers=%u/%u/%u/%u/%u"
 				            " points_by_camera=%u/%u/%u/%u/%u support=%u stereo=%u triangulated=%u "
 				            "error_px=%.3f held_back_cm=%.1f record=%d matched=%d confirmations=%u rejection=%s "
-				            "fail=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64,
+				            "fail=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 " with_learned=%d",
 				            attempts, usable, valid,
 				            source_ns > 0 ? (double)(source_ns - capture_ns) / U_TIME_1MS_IN_NS : -1.0,
 				            at_hint ? "found" : near_only && !record ? "near" : "all", search_ms, standby, result.keyframes, result.features[0], result.features[1],
@@ -2524,7 +2552,8 @@ rift_s_world_thread(void *ptr)
 				            result.camera_points[4], result.supporting_cameras, result.stereo_matches,
 				            result.triangulated, result.max_reprojection_px, 100 * result.held_back_m, record,
 				            result.relocalized, t->world_confirmations, result.rejection ? result.rejection : "none",
-				            fail_paused, fail_sample, fail_gap, fail_flags, fail_generation, fail_guard);
+				            fail_paused, fail_sample, fail_gap, fail_flags, fail_generation, fail_guard,
+				            result.with_learned);
 			}
 			if (processed && result.recorded) {
 				os_mutex_lock(&t->mutex);
@@ -2539,6 +2568,8 @@ rift_s_world_thread(void *ptr)
 				}
 				RIFT_S_INFO("World keyframe recorded count=%u", result.keyframes);
 			}
+			struct xrt_pose learn_pose;
+			bool learn = false;
 			if (processed && result.relocalized && valid && !record && !hint_missed) {
 				struct xrt_pose inverse, candidate;
 				math_pose_invert(&capture.pose, &inverse);
@@ -2605,6 +2636,27 @@ rift_s_world_thread(void *ptr)
 					float drift_m, drift_rad;
 					const bool drift_known =
 					    rift_s_slam_guard_correction(&t->slam_guard, &candidate, &drift_m, &drift_rad);
+					// Of a room that is known well by now, learn the sides that are hard to recognise in this light.
+					if (!t->slam_guard.boundary_confirmed || agrees_generation != generation) {
+						agrees = 0;
+						agrees_since_ns = capture_ns;
+						agrees_generation = generation;
+					} else if (!only_agrees && !(drift_known && drift_m < 0.03f && drift_rad < DEG_TO_RAD(1.5))) {
+						agrees /= 2; // A single look can be off by that much.
+					} else if (!only_agrees) {
+						agrees = MIN(agrees + 1, 2 * RIFT_S_WORLD_LEARN_AFTER_LOOKS);
+						uint32_t inliers = 0;
+						for (int eye = 0; eye < RIFT_S_CAMERA_COUNT; eye++)
+							inliers += result.inliers[eye];
+						learn = u_tune_on(U_TUNE_LEARN_ROOM) && near_only && !t->world_setup &&
+						        !t->slam_guard.world_transition &&
+						        t->slam_guard.state == RIFT_S_SLAM_GUARD_TRACKING &&
+						        agrees >= RIFT_S_WORLD_LEARN_AFTER_LOOKS &&
+						        capture_ns - agrees_since_ns >= RIFT_S_WORLD_LEARN_AFTER_NS &&
+						        capture_ns - learn_tried_ns >= RIFT_S_WORLD_LEARN_EVERY_NS &&
+						        inliers < RIFT_S_WORLD_LEARN_BELOW_INLIERS;
+						math_pose_transform(&t->slam_guard.align, &capture.pose, &learn_pose);
+					}
 					const bool near_last_place =
 					    t->room_wait && !t->room_first && m_vec3_len(m_vec3_sub(result.world_from_imu.position,
 					                                          t->room_wait_position)) < RIFT_S_ROOM_WAIT_NEAR_M;
@@ -2677,6 +2729,10 @@ rift_s_world_thread(void *ptr)
 				    capture_ns - t->world_candidate_ns > RIFT_S_WORLD_VOTE_AGE_NS)
 					t->world_confirmations = 0;
 				os_mutex_unlock(&t->mutex);
+			}
+			if (learn) {
+				learn_tried_ns = capture_ns;
+				world_learn(t, (const struct xrt_frame *const *)frames, &capture.pose.orientation, &learn_pose);
 			}
 		}
 		for (int eye = 0; eye < RIFT_S_CAMERA_COUNT; eye++)

@@ -7,6 +7,8 @@
 #include "rift_s_room_view.hpp"
 #include "rift_s_system.hpp"
 
+#include "util/u_private.h"
+
 #include <d3d11.h>
 #include <dxgi1_2.h>
 
@@ -53,11 +55,13 @@ note(const char *format, ...)
 	SYSTEMTIME now;
 	GetLocalTime(&now);
 	fprintf(file, "%02d:%02d:%02d.%03d ", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+	char text[4096];
 	va_list arguments;
 	va_start(arguments, format);
-	vfprintf(file, format, arguments);
+	vsnprintf(text, sizeof(text), format, arguments);
 	va_end(arguments);
-	fputc('\n', file);
+	u_private_mask(text, sizeof(text)); // Logs get posted publicly.
+	fprintf(file, "%s\n", text);
 	fflush(file);
 }
 

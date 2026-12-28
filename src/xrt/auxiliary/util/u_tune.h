@@ -32,6 +32,7 @@ enum u_tune_id
 {
 	U_TUNE_IGNORE_MISFITS, //!< Head tracking leaves out points that move by themselves, such as on an arm.
 	U_TUNE_IGNORE_SCREENS, //!< Head tracking doesn't follow points on a screen that shows a moving picture.
+	U_TUNE_LEARN_ROOM, //!< The room is learned in other light while playing.
 	U_TUNE_GYRO_LEARNED, //!< Otherwise the gyroscope's values are used as the factory calibrated them.
 	U_TUNE_DISPLAY_OFF, //!< The display is off while nobody wears the headset.
 	U_TUNE_EXACT_LENS,

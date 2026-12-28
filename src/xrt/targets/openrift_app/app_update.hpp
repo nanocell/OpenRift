@@ -59,7 +59,7 @@ source_for(const fs::path &driver);
 
 //! For tests: releases from another server than GitHub's.
 std::unique_ptr<Source>
-releases_from(const std::wstring &latest_url);
+releases_from(const std::wstring &latest_url, const std::optional<Version> &installed = {});
 
 //! What version.txt in a driver folder says. Folders from before 0.49.0 have none.
 std::optional<Version>

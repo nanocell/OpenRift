@@ -38,7 +38,9 @@ Remove-Item "$Output/OpenRift" -Recurse
 $notes = @(); $here = $false
 foreach ($line in Get-Content "$Package/WHATS-NEW.txt") {
 	if ($line -match '^\d+\.\d+\.\d+') { $here = $line.Trim() -eq $version }
-	if ($here) { $notes += $line }
+	if (-not $here) { continue }
+	# A line that goes on becomes one line, because GitHub and OpenRift 0.52.0 keep the breaks.
+	if ($line -match "^ +\S" -and $notes) { $notes[-1] += " " + $line.Trim() } else { $notes += $line }
 }
 if (-not $notes) { throw "WHATS-NEW.txt says nothing about $version." }
 $notes | Set-Content "$Output/release-notes.md" -Encoding utf8NoBOM -ErrorAction SilentlyContinue
