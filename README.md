@@ -10,8 +10,6 @@ OpenRift is a free and open source SteamVR driver for the Rift S, with a Windows
 
 OpenRift has been used with **one headset, on one Windows 10 PC**. Expect rough edges on other PCs.
 
-- The installer is new. It passed trials with a stand-in for SteamVR, but has **not yet been tried with the real one**.
-- Updating from this page works for the standalone version, tried on Windows 11 without a headset. For an installed copy it has only been tried with a stand-in for GitHub.
 - Playing on Windows 11, other graphics cards and other USB controllers are untested.
 - The programs are not signed, so Windows SmartScreen may warn you when you open them.
 - Games that need the Oculus software do not work. OpenRift is for SteamVR.
