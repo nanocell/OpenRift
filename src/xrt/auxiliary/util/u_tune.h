@@ -55,6 +55,7 @@ enum u_tune_id
 	U_TUNE_CONTROLLERS_CALM,
 	U_TUNE_ALL_SAMPLES,
 	U_TUNE_STEADY_CLOCK,
+	U_TUNE_HEADSET_LOG, //!< The headset's own log is copied into the driver's.
 	U_TUNE_COUNT,
 };
 

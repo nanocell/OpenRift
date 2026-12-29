@@ -59,6 +59,7 @@ static struct value values[U_TUNE_COUNT] = {
     [U_TUNE_CONTROLLERS_CALM] = {"controllers_calm", 1, 0, 1, 1, false, "Calm controllers"},
     [U_TUNE_ALL_SAMPLES] = {"all_samples", 1, 0, 1, 1, false, "Use every motion sample"},
     [U_TUNE_STEADY_CLOCK] = {"steady_clock", 1, 0, 1, 1, false, "Steady headset clock"},
+    [U_TUNE_HEADSET_LOG] = {"headset_log", 0, 0, 1, 1, false, "Debug: the headset's USB log"},
 };
 
 //! Bits of a float each, used where @ref changed is not zero.

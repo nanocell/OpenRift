@@ -1,3 +1,6 @@
+0.54.0
+- The driver can copy the headset's own log into its log, to help find out why a headset loses its USB connection. This is off by default and has not been tried with a headset yet. To switch it on, open Advanced in the OpenRift app and switch on "Debug: the headset's USB log".
+
 0.53.0
 - A controller close to your face, such as when you aim or draw a bow, is found more often.
 - The driver now learns how your room looks in other light while you play, which should help it recognize the room in the evening. This has not been tried on a real evening yet. Your saved room stays as it is.

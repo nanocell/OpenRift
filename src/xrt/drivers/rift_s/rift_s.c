@@ -49,6 +49,7 @@
 #include "xrt/xrt_device.h"
 
 #include "rift_s.h"
+#include "rift_s_firmware_log.h"
 #include "rift_s_hmd.h"
 #include "rift_s_controller.h"
 #include "rift_s_camera.h"
@@ -260,6 +261,7 @@ rift_s_system_create(struct xrt_prober *xp,
 	}
 
 	u_tune_load(NULL);
+	sys->firmware_log = rift_s_firmware_log_create();
 	sys->tracker = rift_s_tracker_create(&sys->base, &sys->xfctx, &sys->hmd_config);
 	if (sys->tracker == NULL) {
 		RIFT_S_ERROR("Failed to init tracking");
@@ -343,6 +345,7 @@ rift_s_system_free(struct rift_s_system *sys)
 
 	/* Stop the packet reading thread */
 	os_thread_helper_destroy(&sys->oth);
+	rift_s_firmware_log_destroy(sys->firmware_log);
 
 	/* The world worker reads SLAM and camera buffers owned by the frame context. */
 	if (sys->tracker != NULL) {

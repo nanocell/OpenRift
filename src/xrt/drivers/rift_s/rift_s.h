@@ -109,6 +109,8 @@ struct rift_s_system
 
 	/* Packet processing thread */
 	struct os_thread_helper oth;
+	//! Not needed for anything, NULL if it can't be read.
+	struct rift_s_firmware_log *firmware_log;
 	struct os_hid_device *handles[3];
 	//! Borrowed from the instance, which outlives all registered devices.
 	struct xrt_prober *prober;

@@ -122,6 +122,9 @@ The logs are in %LOCALAPPDATA%\monado:
   rift-s-guard.log                           Room Setup
   rift-s-island.log, rift-s-island-moving.log   the island, and the dark view with "..." at the start
   rift-s-menu.log                            the menu in the headset, since SteamVR was started
+If the headset keeps losing its USB connection, the app can make the driver log what the headset itself reports: on the
+Advanced page, switch on "Debug: the headset's USB log". It is off by default. The Tuning page of the headset's menu has
+a switch of its own with that name, which the app does not show. The driver logs while either one is on.
 SteamVR's own log is vrserver.txt in Steam's logs folder.
 If you share logs, send only the files that end in .log. Others in the folder can have pictures of your room or numbers of
 your devices in them, also in their names.

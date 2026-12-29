@@ -22,6 +22,7 @@
 #include "util/u_private.h"
 
 #include "openvr.h"
+#include "../../drivers/rift_s/rift_s_firmware_log_switch.h"
 #include "../../state_trackers/steamvr_drv/ovrd_dashboard.hpp"
 #include "../../state_trackers/steamvr_drv/ovrd_early_start.hpp"
 #include "../../state_trackers/steamvr_drv/ovrd_island_sound.hpp"
@@ -85,6 +86,7 @@ struct Choices
 	RiftSTheme theme = RiftSTheme::Island;
 	int volume = 0;
 	bool close_dashboard = true, vr_view = false, early_start = true, update_checks = true;
+	bool headset_log = false; //!< For finding faults only.
 
 	static Choices
 	read()
@@ -95,7 +97,8 @@ struct Choices
 		        rift_s_closes_dashboard(),
 		        rift_s_vr_view_forced(),
 		        rift_s_starts_early(),
-		        update::checks_by_itself()};
+		        update::checks_by_itself(),
+		        rift_s_firmware_log_is_on()};
 	}
 };
 
@@ -669,6 +672,12 @@ class Pages
 		                "end in .log. Others in that folder can have pictures of your room or numbers of your devices in them.", x, y, w, 14, kSoft) + 14;
 		ui.button("logs", "Open the folder with the logs", x, y, false, true, [this] { act.open_logs(); });
 		y += 56;
+		heading("Debug");
+		switch_row("Debug: the headset's USB log",
+		           "Only for finding out why the headset loses its USB connection, so leave it off otherwise. The driver then "
+		           "copies the headset's own log into rift-s-driver.log. It follows within seconds, also while SteamVR runs. "
+		           "The headset's menu has a switch of its own under Tuning, and the driver logs while either is on.",
+		           v.choices.headset_log, &Choices::headset_log);
 	}
 
 	void
@@ -1420,6 +1429,8 @@ class App
 			ok &= rift_s_start_early(c.early_start);
 		if (c.update_checks != before.update_checks)
 			ok &= update::set_checks_by_itself(c.update_checks);
+		if (c.headset_log != before.headset_log)
+			ok &= rift_s_firmware_log_switch(c.headset_log);
 		view.choices = Choices::read();
 		if (!ok)
 			say({Level::Attention, "The choice could not be saved."});

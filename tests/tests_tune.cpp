@@ -274,3 +274,26 @@ TEST_CASE("The page of the menu and the driver understand each other")
 	CHECK((t.state() == TuneAnswer::State::Ready && t.unusual() == 0));
 	CHECK(files.read() == t);
 }
+
+TEST_CASE("The menu can switch the headset's own log on, at once")
+{
+	Files f;
+	f.start();
+	CHECK_FALSE(u_tune_on(U_TUNE_HEADSET_LOG));
+	REQUIRE(u_tune_write_list(f.path.c_str()));
+	std::ifstream file(f.dir / "rift-s-tune-list.txt");
+	const auto list = rift_s::menu::tune_list(file);
+	REQUIRE(list.size() == U_TUNE_COUNT);
+	const auto &log = list.back();
+	CHECK(log.name == "headset_log");
+	CHECK(log.is_switch());
+	CHECK(log.normal == 0);
+	CHECK_FALSE(log.restarts);
+	const uint32_t restarts = u_tune_restart_generation();
+	f.wish("apply=1\nheadset_log=1\n");
+	f.poll();
+	CHECK(u_tune_on(U_TUNE_HEADSET_LOG));
+	CHECK(u_tune_restart_generation() == restarts);
+	f.start(); // And it stays on.
+	CHECK(u_tune_on(U_TUNE_HEADSET_LOG));
+}

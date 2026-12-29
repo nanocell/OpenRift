@@ -358,6 +358,9 @@ if(XRT_BUILD_DRIVER_RIFT_S)
 		rift_s/rift_s_slam_guard.h
 		rift_s/rift_s_firmware.c
 		rift_s/rift_s_firmware.h
+		rift_s/rift_s_firmware_log.c
+		rift_s/rift_s_firmware_log.h
+		rift_s/rift_s_firmware_log_switch.h
 		rift_s/rift_s_haptics.c
 		rift_s/rift_s_haptics.h
 		rift_s/rift_s_hmd.c
@@ -404,6 +407,9 @@ if(XRT_BUILD_DRIVER_RIFT_S)
 	target_link_libraries(drv_rift_s PRIVATE ${OpenCV_LIBRARIES})
 	if(XRT_BUILD_DRIVER_HANDTRACKING)
 		target_link_libraries(drv_rift_s PRIVATE drv_ht)
+	endif()
+	if(WIN32)
+		target_link_libraries(drv_rift_s PRIVATE cfgmgr32)
 	endif()
 	list(APPEND ENABLED_HEADSET_DRIVERS rift-s)
 endif()
